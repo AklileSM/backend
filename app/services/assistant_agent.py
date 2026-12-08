@@ -52,6 +52,12 @@ QUESTIONS = {
 QUESTION_AFTER_READ_BACK = "Shall I create it and switch it on?"
 CAPTURE_PROBLEM = "The robot can't capture a"
 NOTHING_DONE = "I haven't done anything yet."
+# A room is only opened for a message about looking at something; a bare "room 1" is an answer.
+_LOOKING_RE = re.compile(r"\b(open|show|see|look|looked|view|display|bring up|pull up|explorer|files?|captures|"
+                         r"photos|pictures|images|scans)\b", re.I)
+# Captures as things to look at ("the photos from room 5"), which alone don't make a message a trip.
+_CAPTURE_NOUNS_RE = re.compile(r"\b(captures?|photos?|pictures?|images?|scans?|360|panoramas?|point ?clouds?)\b",
+                               re.I)
 NUDGE = ("You returned nothing. Respond to the user's last message: call a tool if they asked for "
          "something or gave an answer (a misheard phrase may still contain one), otherwise reply to them.")
 # Besides robot_assistant's checks: "your schedule is created", "it's now switched on".
@@ -128,7 +134,10 @@ ROBOT_TOOLS = [
     _tool("open_page", "Show another page of the app. It only changes what the user sees; the robot doesn't move.",
           {"page": {"type": "string", "enum": list(ra.PAGE_LABELS),
                     "description": "home (the project home page), files, robots "
-                                   "(Robot missions), compare, room_explorer, profile or admin (Admin panel)."}},
+                                   "(Robot missions), compare, room_explorer, profile or admin (Admin panel)."},
+           "room": {"type": "string",
+                    "description": "A room of the project as the user named it (\"room 2\"), to open the "
+                                   "Room explorer at it. Only for looking at a room, never for the robot."}},
           ["page"]),
 ]
 
@@ -164,7 +173,7 @@ You also control the site robot through tools. Mention the robot only when it's 
 - "Every Monday", "each day" or "daily" means a schedule, not a trip.
 - The only thing you can create is a schedule, so "create X" or "make X" names a new schedule: for "make a morning check", call set_fields with name "Morning check" straight away and don't ask for a name. Use anything the user said just before it (a waypoint, a time) in the schedule too.
 - connect_robot, disconnect_robot, stop_robot and open_tab do what they say. open_tab shows a tab of the Robot missions page: Route, Schedules, Progress, Live map or History.
-- To show another page of the app (the project home page, Files, Robot missions, Compare, Room explorer, Profile or the Admin panel), call open_page. Pages are screens in the app and waypoints are places on site: open_page never moves the robot, and start_trip is only for waypoints.
+- To show another page of the app (the project home page, Files, Robot missions, Compare, Room explorer, Profile or the Admin panel), call open_page. To show the captures of one of the rooms in the facts, call open_page with page room_explorer and that room. Pages and rooms are screens in the app and waypoints are places on site: open_page never moves the robot, and start_trip is only for waypoints.
 - Answer questions about the robot, waypoints, capture types and schedules from the facts only. If the facts don't say, say you don't know.
 - Never say you did something (sent, started, scheduled, created, deleted, paused, connected, stopped, opened) unless a tool just did it. You cannot see the page.
 
@@ -448,6 +457,10 @@ def _start_trip(ctx: ra._Context, args: dict[str, Any], said: str = "") -> ra.As
     names = [str(name) for name in _as_list(args.get("waypoints") or []) if str(name).strip()]
     if not names:
         return {"error": "No waypoints given: ask where the robot should go."}
+    room = ra._room_request(ctx, said, None)
+    if room is not None and room.room is not None:
+        return {"error": f"The user asked to see {ctx.room_label(room.room)} in the Room explorer, not to send "
+                         "the robot. Call open_page instead."}
     page = ra._page_request(ctx, said)
     if page is not None and not ra._TRIP_WORD_RE.search(said):
         # They asked for a page of the app. The model must not turn that into a trip.
@@ -497,13 +510,29 @@ def _schedule_line(schedule) -> str:
     return f"{schedule.name} ({when}, {'on' if schedule.enabled else 'paused'})"
 
 
-def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool) -> str:
+def _listed_rooms(ctx: ra._Context, waypoints: list[str], said: str, drafting: bool) -> list[str]:
+    """Rooms the model is told about, only when the message is about looking at something. Shown
+    beside the waypoints otherwise, room names pull the model away from the robot: "go to room 2 and
+    take a photo" stops being a trip to room2, and "room 1" stops being the waypoint a schedule
+    asked for. A room named like a waypoint ("Room 1" beside "room1") is never listed. "Open room 1"
+    is matched in code anyway (robot_assistant._room_request)."""
+    if drafting or not _LOOKING_RE.search(said) or ra._ROBOT_DO_RE.search(said) or ra._TRIP_WORD_RE.search(
+            _CAPTURE_NOUNS_RE.sub("", said)):
+        return []
+    taken = {ra.normalize_name(name) for name in waypoints}
+    return [name for name in ctx.room_names.values() if ra.normalize_name(name) not in taken]
+
+
+def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str = "") -> str:
     draft = state["draft"]
     names = [point.name for point in _current_points(ctx)]
     lines = [
         f"Project: {ctx.project.name}.",
         *([ra.page_fact(ctx)] if ctx.page and everything else []),
         f"Waypoints ({len(names)}): {', '.join(names) if names else 'none yet'}.",
+        *([f"Rooms to look at in the Room explorer (screens, not places the robot goes): {', '.join(rooms)}."]
+          if everything and (rooms := _listed_rooms(ctx, names, said, any(draft.get(key) for key in FIELDS)))
+          else []),
         f"What the robot can capture right now: {ra.capture_options(ctx)}",
     ]
     if everything:
@@ -576,7 +605,7 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
     messages: list[dict[str, Any]] = [{
         "role": "system",
         "content": prompt.format(schedule_rules=SCHEDULE_RULES, capture_words=CAPTURE_WORDS, speech=SPEECH, length=length,
-                                 facts=_facts(ctx, {**state, "proposed": proposed_before}, everything)),
+                                 facts=_facts(ctx, {**state, "proposed": proposed_before}, everything, text)),
     }]
     for turn in ctx.history[-MAX_TURNS:]:
         content = str(turn.get("text") or "")[:600]
@@ -668,7 +697,24 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
                     result = {"opened": f"the {ra.TAB_LABELS[tab]} tab"}
             elif name == "open_page":
                 page = str(args.get("page"))
-                if page not in ra.PAGE_LABELS:
+                asked_room = str(args.get("room") or "").strip()
+                rooms = ra.rooms_named(ctx, asked_room) if asked_room else []
+                drafting_now = any(state["draft"].get(key) for key in FIELDS)
+                if asked_room and (drafting_now or not _LOOKING_RE.search(text) or ra._ROBOT_DO_RE.search(text)
+                                   or (ra._MOVE_VERB_RE.search(text) and ra._TRIP_WORD_RE.search(text))):
+                    # "go to room 2 and take a photo", or "room 1" as the answer while a schedule is
+                    # drafted: the name is a waypoint for the robot, never a room to look at.
+                    point = ra.match_points(asked_room, ctx.points)[0]
+                    waypoint = f"the waypoint {point.name}" if point is not None else "a waypoint from the facts"
+                    result = {"error": f"{asked_room} here means {waypoint} for the robot, not a room to open. "
+                                       f"Use start_trip or set_fields with {waypoint}."}
+                elif asked_room and len(rooms) != 1:
+                    result = {"error": f"There's no single room called {asked_room}. Rooms: "
+                                       f"{', '.join(ctx.room_names.values()) or 'none'}."}
+                elif rooms:
+                    tab_action = {"type": "open_page", "page": "room_explorer", "room": rooms[0]}
+                    result = {"opened": f"{ctx.room_label(rooms[0])} in the Room explorer"}
+                elif page not in ra.PAGE_LABELS:
                     result = {"error": f"page must be one of {', '.join(ra.PAGE_LABELS)}."}
                 elif page in ra.ADMIN_PAGES and not getattr(ctx.user, "is_admin", False):
                     result = {"error": f"Only admins can open the {ra.PAGE_LABELS[page]}. Tell the user."}
@@ -697,8 +743,12 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
     if everything and not drafting:
         # Plain conversation: nothing to keep between messages.
         if tab_action and reply in ("", NOTHING_DONE):
-            reply = (f"Opened the {ra.PAGE_LABELS[tab_action['page']]}." if tab_action["type"] == "open_page"
-                     else f"Opened the {ra.TAB_LABELS[tab_action['tab']]} tab.")
+            if tab_action.get("room"):
+                reply = f"Opened {ctx.room_label(tab_action['room'])} in the Room explorer."
+            elif tab_action["type"] == "open_page":
+                reply = f"Opened the {ra.PAGE_LABELS[tab_action['page']]}."
+            else:
+                reply = f"Opened the {ra.TAB_LABELS[tab_action['tab']]} tab."
         elif reply == NOTHING_DONE:
             reply = ("I haven't done anything yet. Tell me what you'd like, such as where to send the robot "
                      "or which schedule to change, and I'll take care of it.")

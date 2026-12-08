@@ -1760,6 +1760,161 @@ def _page_or_waypoint(request: _PageRequest, state: dict[str, Any] | None) -> As
     )
 
 
+# Opening one room of the project ("open room 2", "show me the files for room 2"): the Room
+# explorer at that room. Like pages, it only changes what the user sees.
+_VIEW_VERB_RE = re.compile(r"\b(?:open|show(?: me)?|bring up|pull up|switch to|display|view)\b", re.I)
+_MOVE_VERB_RE = re.compile(r"\b(?:go to|take me to|bring me to|navigate to|head to|jump to)\b", re.I)
+# Words that make a sentence with a room in it something for the robot to do, not a view. Capture
+# nouns alone ("show me the photos from room 2") don't: those are things to look at.
+_ROBOT_DO_RE = re.compile(r"\b(robot|send|drive|walk|capture|scan it|take (?:a|an|some)\s+\w+|go and)\b", re.I)
+# Speech recognition writes "room 2" as "room to" and "room 4" as "room for".
+_ROOM_SOUNDS = {"to": "2", "too": "2", "for": "4"}
+
+
+def _room_tokens(text: str, *, sounds: bool = False) -> list[str]:
+    words = re.findall(r"[a-z]+|\d+", text.lower())
+    words = [_NUMBER_WORDS.get(word, word) for word in words]
+    if sounds:
+        words = [_ROOM_SOUNDS.get(word, word) if i and words[i - 1] == "room" else word for i, word in enumerate(words)]
+    return words
+
+
+def _contains(tokens: list[str], key: list[str]) -> int | None:
+    """Where key appears in tokens as whole words ("room 1" is not in "room 10"), or None."""
+    for start in range(len(tokens) - len(key) + 1):
+        if tokens[start : start + len(key)] == key:
+            return start
+    return None
+
+
+def rooms_named(ctx: _Context, text: str) -> list[str]:
+    """Slugs of the project's rooms a message names, by name or slug, longest names first."""
+    found: dict[str, int] = {}
+    for sounds in (False, True):
+        tokens = _room_tokens(text, sounds=sounds)
+        for slug, name in ctx.room_names.items():
+            for key in {tuple(_room_tokens(name)), tuple(_room_tokens(slug))}:
+                if key and _contains(tokens, list(key)) is not None:
+                    found[slug] = max(found.get(slug, 0), len(key))
+        if found:
+            break  # a room heard as said beats one only matched by its misheard number
+    # "Room 2 annex" named means "room 2" wasn't meant on its own.
+    keys = {slug: _room_tokens(ctx.room_names[slug]) for slug in found}
+    return [slug for slug in sorted(found, key=lambda s: -found[s])
+            if not any(other != slug and found[other] > found[slug] and _contains(keys[other], keys[slug]) is not None
+                       for other in found)]
+
+
+@dataclass
+class _RoomRequest:
+    room: str | None
+    # Several rooms named: ask which.
+    rooms: list[str] = field(default_factory=list)
+    # What the message asks besides the room ("… and pause the night patrol"), handled after it.
+    rest: str = ""
+
+
+# Words around a room name that only say where to look: "open the files page for room 2".
+_ROOM_FILLER_RE = re.compile(
+    r"\b(?:the|my|our|a|files?|fans|page|view|screen|section|room explorer|explorer|in|for|of|from|at|please|"
+    r"me|photos?|pictures?|images?|captures?|scans?|said|first|now|up|it|there)\b",
+    re.I,
+)
+
+
+def _room_name_re(name: str) -> str:
+    """A pattern for a room's name as people say it: "Room 2", "room-2", "room two", "room to"."""
+    digits = {value: word for word, value in _NUMBER_WORDS.items()}
+    parts = []
+    for token in _room_tokens(name):
+        if token.isdigit():
+            options = [token, *([digits[token]] if token in digits else []),
+                       *[sound for sound, value in _ROOM_SOUNDS.items() if value == token]]
+            parts.append("(?:" + "|".join(options) + ")")
+        else:
+            parts.append(re.escape(token))
+    return r"\b" + r"[\s\-_]*".join(parts) + r"\b"
+
+
+def _room_spans(ctx: _Context, text: str, start: int) -> list[tuple[int, int, str]]:
+    """Where the project's rooms are named in text from `start`, in order, as (start, end, slug).
+    A name inside a longer one ("Room 2" in "Room 2 annex") doesn't count on its own."""
+    spans = []
+    for slug, name in ctx.room_names.items():
+        found = [m for pattern in {name, slug} if (m := re.compile(_room_name_re(pattern), re.I).search(text, start))]
+        if found:
+            first = min(found, key=lambda m: (m.start(), -m.end()))
+            spans.append((first.start(), first.end(), slug))
+    return sorted(
+        (s for s in spans if not any(o != s and o[0] <= s[0] and s[1] <= o[1] for o in spans)),
+        key=lambda s: s[0],
+    )
+
+
+def _room_rest(tail: str) -> str:
+    """What a room request asks besides the room ("and pause the night patrol"), or "" when the
+    words after the room only say where to look ("in the room explorer")."""
+    rest = tail.strip(" ,.;!?")
+    previous = None
+    while rest != previous:
+        previous = rest
+        rest = _CONNECTOR_RE.sub("", rest).strip(" ,.;!?")
+    meaning = re.sub(r"\s+", " ", _ROOM_FILLER_RE.sub(" ", rest)).strip(" ,.;!?")
+    return "" if _EMPTY_REST_RE.match(meaning) or len(meaning.split()) < 2 else rest
+
+
+def _room_request(ctx: _Context, text: str, state: dict[str, Any] | None) -> _RoomRequest | None:
+    """A request to see one room of the project ("open room 2"), if the message is one."""
+    if not ctx.room_names or (_QUESTION_RE.search(text) and not _POLITE_ASK_RE.match(text)):
+        return None
+    if _SCHEDULE_REQUEST_RE.search(text) or _RECURRING_RE.search(text):
+        return None  # "a schedule called display check at room 2 every Monday": a schedule, not a view
+    view = _VIEW_VERB_RE.search(text)
+    move = _MOVE_VERB_RE.search(text)
+    verb = min((m for m in (view, move) if m), key=lambda m: m.start(), default=None)
+    if verb is None:
+        return None
+    spans = _room_spans(ctx, text, verb.end())
+    if not spans:
+        return None
+    head_end = spans[0][1]
+    if _ROBOT_DO_RE.search(text[:head_end]):
+        return None  # "send the robot to … and show me room 2": the robot's request comes first
+    tail = text[head_end:]
+    if _ROBOT_DO_RE.search(tail) or _VIEW_VERB_RE.search(tail) or _MOVE_VERB_RE.search(tail):
+        # "open room 2 and send the robot to room 3": only the first room is to look at.
+        rooms, rest = [spans[0][2]], _room_rest(tail)
+    else:
+        rooms = list(dict.fromkeys(slug for _, _, slug in spans))
+        rest = _room_rest(tail) if len(rooms) == 1 else ""
+    if len(rooms) > 1:
+        return _RoomRequest(room=None, rooms=rooms)
+    room = rooms[0]
+    if verb is move:
+        # "go to room 2" has always been for the robot when it can go there: it asks which of the
+        # room's waypoints, or what to capture, before it moves. It's also the answer to "where
+        # should the robot go?". Only a room the robot has nowhere to go in is opened instead.
+        robot_could_go = bool(ctx.rooms().get(room)) or match_points(ctx.room_names[room], ctx.points)[0] is not None
+        if (robot_could_go or ctx.page == "robots" or (state and state.get("awaiting"))
+                or _TRIP_WORD_RE.search(text)):
+            return None
+    return _RoomRequest(room=room, rest=rest)
+
+
+def _open_room(ctx: _Context, request: _RoomRequest, state: dict[str, Any] | None) -> AssistantResult:
+    explorer = PAGE_LABELS["room_explorer"]
+    if request.room is None:
+        names = _join([ctx.room_label(slug) for slug in request.rooms], "or")
+        reply = f"Which room should I open: {names}?"
+        action = None
+    else:
+        reply = f"Opened {ctx.room_label(request.room)} in the {explorer}."
+        action = {"type": "open_page", "page": "room_explorer", "room": request.room}
+    if state and (state.get("reask") or state.get("question")):
+        reply = f"{reply} {state.get('reask') or state['question']}"
+    return AssistantResult(reply=reply, state=state, action=action)
+
+
 def _open_and_offer(tabs: list[str]) -> AssistantResult:
     first, rest = tabs[0], tabs[1:]
     reply = f"Opened the {TAB_LABELS[first]} tab."
@@ -2499,7 +2654,9 @@ def _handle_message(
             .order_by(RobotCapturePoint.name.asc())
         ).all()
     )
-    rooms = db.scalars(select(Room).where(Room.project_id == project.id)).all()
+    rooms = db.scalars(
+        select(Room).where(Room.project_id == project.id).order_by(Room.sort_order.asc(), Room.name.asc())
+    ).all()
     robot = db.scalar(select(User).where(or_(User.id == robot_id, User.username == robot_id)))
     presence = (
         db.scalar(select(RobotPresence).where(RobotPresence.robot_user_id == robot.id)) if robot is not None else None
@@ -2555,7 +2712,23 @@ def _handle_message(
         # Opening a page of the app is decided here, in every mode, before any model: a name that is
         # both a page and a waypoint is asked about, never guessed. Stops and cancels go on as before.
         stopping = _STOP_RE.search(text) and not _QUESTION_RE.search(text)
-        page_request = None if stopping or _CANCEL_RE.search(text) else _page_request(ctx, text)
+        holding = stopping or _CANCEL_RE.search(text)
+        # A room before a page: "open the files page for room 2" is that room, not the Files page.
+        room_request = None if holding else _room_request(ctx, text, state)
+        if room_request is not None:
+            if not room_request.rest:
+                return _open_room(ctx, room_request, state)
+            # "open room 2 and pause the night patrol": the rest is its own request.
+            opened = _open_room(ctx, room_request, None)
+            inner = _handle_message(**{**call, "message": room_request.rest})
+            if inner.action is not None and opened.action is not None:
+                # One action per reply: what the rest did wins, and the room is offered instead.
+                name = ctx.room_label(room_request.room)
+                return AssistantResult(reply=f'{inner.reply} Say "open {name}" when you want it.'.strip(),
+                                       state=inner.state, action=inner.action)
+            return AssistantResult(reply=f"{opened.reply} {inner.reply}".strip(), state=inner.state,
+                                   action=inner.action or opened.action)
+        page_request = None if holding else _page_request(ctx, text)
         if page_request is not None:
             if page_request.clash is not None:
                 return _page_or_waypoint(page_request, state)
