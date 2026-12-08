@@ -123,8 +123,13 @@ ROBOT_TOOLS = [
     _tool("connect_robot", "Connect the robot (bring it online)."),
     _tool("disconnect_robot", "Disconnect the robot (take it offline), or stop it connecting."),
     _tool("stop_robot", "Stop the capture the robot is running, or stop it returning."),
-    _tool("open_tab", "Show one of the robots page's tabs.",
+    _tool("open_tab", "Show one of the Robot missions page's tabs, opening that page first if needed.",
           {"tab": {"type": "string", "enum": list(ra.TAB_LABELS)}}, ["tab"]),
+    _tool("open_page", "Show another page of the app. It only changes what the user sees; the robot doesn't move.",
+          {"page": {"type": "string", "enum": list(ra.PAGE_LABELS),
+                    "description": "home (the project home page), files, robots "
+                                   "(Robot missions), compare, room_explorer, profile or admin (Admin panel)."}},
+          ["page"]),
 ]
 
 SCHEDULE_RULES = """Creating a schedule (a name, waypoints visited in order, a time of day, the days of the week it runs, and what to capture at each stop):
@@ -158,7 +163,8 @@ You also control the site robot through tools. Mention the robot only when it's 
 - To delete, pause, resume or run a saved schedule now, call manage_schedule with its name from the facts.
 - "Every Monday", "each day" or "daily" means a schedule, not a trip.
 - The only thing you can create is a schedule, so "create X" or "make X" names a new schedule: for "make a morning check", call set_fields with name "Morning check" straight away and don't ask for a name. Use anything the user said just before it (a waypoint, a time) in the schedule too.
-- connect_robot, disconnect_robot, stop_robot and open_tab do what they say. The page has these tabs: Route, Schedules, Progress, Live map and History.
+- connect_robot, disconnect_robot, stop_robot and open_tab do what they say. open_tab shows a tab of the Robot missions page: Route, Schedules, Progress, Live map or History.
+- To show another page of the app (the project home page, Files, Robot missions, Compare, Room explorer, Profile or the Admin panel), call open_page. Pages are screens in the app and waypoints are places on site: open_page never moves the robot, and start_trip is only for waypoints.
 - Answer questions about the robot, waypoints, capture types and schedules from the facts only. If the facts don't say, say you don't know.
 - Never say you did something (sent, started, scheduled, created, deleted, paused, connected, stopped, opened) unless a tool just did it. You cannot see the page.
 
@@ -245,6 +251,27 @@ def _check_waypoints(ctx: ra._Context, values: list[Any]) -> tuple[list[str] | N
     return (ids if ids and not problems else None), problems
 
 
+# Anything that could be the person giving a time. The rule parser can't read every way of saying
+# one ("half past six"), so a time is only refused when nothing like this was said at all.
+_TIME_WORDS_RE = re.compile(
+    r"\d|\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|"
+    r"noon|midday|midnight|o'?clock|half|quarter|a\.?m\.?|p\.?m\.?)\b",
+    re.I,
+)
+NO_TIME_SAID = "The user hasn't said a time yet. Ask what time it should run."
+
+
+def _time_said(ctx: ra._Context, said: str, earlier: str) -> bool:
+    """Whether this message or the person's recent ones could hold a time. Waypoint names don't
+    count: "room 1" is not one o'clock."""
+    words = f"{earlier} {said}"
+    for point in sorted(ctx.points, key=lambda p: len(p.name), reverse=True):
+        # "room1" is also said "room 1" or "room-1".
+        parts = re.split(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", point.name)
+        words = re.sub(r"[\s-]*".join(re.escape(part) for part in parts), " ", words, flags=re.I)
+    return bool(_TIME_WORDS_RE.search(words))
+
+
 def _check_time(value: Any, said: str = "") -> tuple[str | None, list[str]]:
     text = str(value).strip()
     match = re.fullmatch(r"([01]?\d|2[0-3])[:.]([0-5]\d)", text)
@@ -264,9 +291,40 @@ def _check_time(value: Any, said: str = "") -> tuple[str | None, list[str]]:
 
 
 _DAY_GROUP_RE = re.compile(r"\b(week ?days?|work ?days|working days|week ?ends?|every ?day|everyday|daily)\b", re.I)
+_DAY_NAMES = [name.lower() for name in ra.WEEKDAY_NAMES]
+# Words that start an edit of the days: "add saturday", "remove wednesday", "friday instead of monday".
+_EDIT_RE = re.compile(rf"(?P<add>{ra._ADD_RE.pattern})|(?P<remove>{ra._REMOVE_RE.pattern}|\binstead of\b|"
+                      r"\brather than\b|\bbut not\b|\bexcept\b)", re.I)
 
 
-def _check_weekdays(values: list[Any], said: str = "") -> tuple[list[int] | None, list[str]]:
+def _days_named(text: str) -> set[int]:
+    """Days named in the text, misspelt ones included ("wedensday"), which speech and typing produce."""
+    days = set(ra.parse_weekdays(text) or [])
+    for word in re.findall(r"[a-z]{5,}", text.lower()):
+        close = difflib.get_close_matches(word, _DAY_NAMES, n=1, cutoff=0.75)
+        if close:
+            days.add(_DAY_NAMES.index(close[0]))
+    return days
+
+
+def _days_after_edit(current: list[int], said: str) -> list[int] | None:
+    """The days after "remove wednesday and add saturday and monday", worked out from the words, or
+    None when the message isn't only adding and removing days. Models drop untouched days here."""
+    if not current:
+        return None
+    matches = list(_EDIT_RE.finditer(said))
+    if not matches or _days_named(said[:matches[0].start()]):
+        return None  # days named outside an add/remove ("Monday, and add Friday") replace: the model's call
+    days, edited = set(current), False
+    for match, after in zip(matches, matches[1:] + [None]):
+        named = _days_named(said[match.end():after.start() if after else len(said)])
+        if named:
+            edited = True
+            days = days - named if match.group("remove") else days | named
+    return sorted(days) if edited and days else None
+
+
+def _check_weekdays(values: list[Any], said: str = "", current: list[int] | None = None) -> tuple[list[int] | None, list[str]]:
     days: set[int] = set()
     for value in values:
         if isinstance(value, int) and 0 <= value <= 6:
@@ -276,6 +334,9 @@ def _check_weekdays(values: list[Any], said: str = "") -> tuple[list[int] | None
         if not found:
             return None, [f'"{value}" is not a day of the week.']
         days.update(found)
+    edited = _days_after_edit(current or [], said)
+    if edited is not None:
+        return edited, []
     # Models miscount "every weekday" and the like; the person's own words decide those.
     heard = ra.parse_weekdays(said) if _DAY_GROUP_RE.search(said) else None
     if heard and sorted(days) != heard and not (ra._ADD_RE.search(said) or ra._REMOVE_RE.search(said)):
@@ -316,16 +377,24 @@ def _as_list(value: Any) -> list[Any]:
 
 
 def set_fields(ctx: ra._Context, draft: dict[str, Any], args: dict[str, Any],
-               said: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+               said: str = "", earlier: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """(new draft, result for the model). Only values that pass their check change the draft.
-    `said` is the person's message, for checks the model's tidied-up values would hide."""
+    `said` is the person's message, for checks the model's tidied-up values would hide; `earlier`
+    their recent messages before it (None: not known, so a time isn't checked against the words)."""
     draft = _empty_draft() if args.get("start_over") is True else {**draft}
     problems: list[str] = []
+
+    def check_time(value: Any) -> tuple[str | None, list[str]]:
+        # Live, "a schedule called fixcheck at the kitchen on Wednesday" came back with 00:00.
+        if earlier is not None and value != draft.get("time") and not _time_said(ctx, said, earlier):
+            return None, [NO_TIME_SAID]
+        return _check_time(value, said)
+
     checks = {
         "name": lambda v: _check_name(ctx, v, said),
         "waypoints": lambda v: _check_waypoints(ctx, _as_list(v)),
-        "time": lambda v: _check_time(v, said),
-        "weekdays": lambda v: _check_weekdays(_as_list(v), said),
+        "time": check_time,
+        "weekdays": lambda v: _check_weekdays(_as_list(v), said, draft.get("weekdays")),
         "capture": lambda v: _check_capture(ctx, _as_list(v)),
     }
     for key, check in checks.items():
@@ -374,11 +443,16 @@ def create(ctx: ra._Context, draft: dict[str, Any], enable: bool) -> ra.Assistan
 # --- robot tools ----------------------------------------------------------------------------
 
 
-def _start_trip(ctx: ra._Context, args: dict[str, Any]) -> ra.AssistantResult | dict[str, Any]:
+def _start_trip(ctx: ra._Context, args: dict[str, Any], said: str = "") -> ra.AssistantResult | dict[str, Any]:
     """Hands a checked trip to the coded flow, which asks what's missing, connects and starts it."""
     names = [str(name) for name in _as_list(args.get("waypoints") or []) if str(name).strip()]
     if not names:
         return {"error": "No waypoints given: ask where the robot should go."}
+    page = ra._page_request(ctx, said)
+    if page is not None and not ra._TRIP_WORD_RE.search(said):
+        # They asked for a page of the app. The model must not turn that into a trip.
+        return {"error": f"The user asked to see the {ra.PAGE_LABELS[page.page]}, not to send the robot. "
+                         "Call open_page instead."}
     ids, problems = _check_waypoints(ctx, names)
     capture: list[str] = []
     if args.get("capture"):
@@ -428,6 +502,7 @@ def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool) -> str:
     names = [point.name for point in _current_points(ctx)]
     lines = [
         f"Project: {ctx.project.name}.",
+        *([ra.page_fact(ctx)] if ctx.page and everything else []),
         f"Waypoints ({len(names)}): {', '.join(names) if names else 'none yet'}.",
         f"What the robot can capture right now: {ra.capture_options(ctx)}",
     ]
@@ -511,6 +586,7 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
     tools = SCHEDULE_TOOLS + ROBOT_TOOLS if everything else SCHEDULE_TOOLS
 
     start_draft = state["draft"]
+    earlier = " ".join(str(turn.get("text") or "") for turn in ctx.history[-MAX_TURNS:] if turn.get("role") != "assistant")
     reply = ""
     nudged = False
     acted = False  # a tool ran this turn, so an empty answer after it is fine
@@ -553,7 +629,11 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
             if not any(tool["function"]["name"] == name for tool in tools):
                 result: dict[str, Any] = {"error": f"There is no tool called {name}."}
             elif name == "set_fields":
-                draft, result = set_fields(ctx, state["draft"], args, said=text)
+                if args.get("start_over") is True and not _NEW_SCHEDULE_RE.search(text):
+                    # Live, "also change the name to X" was taken as a new schedule and wiped the
+                    # route. Only the person's words start over; otherwise these are edits.
+                    args = {**args, "start_over": False}
+                draft, result = set_fields(ctx, state["draft"], args, said=text, earlier=earlier)
                 notes += [problem for problem in result["problems"] if problem.startswith(CAPTURE_PROBLEM)]
                 if draft != state["draft"]:
                     proposed_before = False  # a changed schedule must be read back again
@@ -586,10 +666,21 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
                 else:
                     tab_action = {"type": "open_tab", "tab": tab}
                     result = {"opened": f"the {ra.TAB_LABELS[tab]} tab"}
+            elif name == "open_page":
+                page = str(args.get("page"))
+                if page not in ra.PAGE_LABELS:
+                    result = {"error": f"page must be one of {', '.join(ra.PAGE_LABELS)}."}
+                elif page in ra.ADMIN_PAGES and not getattr(ctx.user, "is_admin", False):
+                    result = {"error": f"Only admins can open the {ra.PAGE_LABELS[page]}. Tell the user."}
+                elif ctx.page == page:
+                    result = {"note": f"The user is on the {ra.PAGE_LABELS[page]} already."}
+                else:
+                    tab_action = {"type": "open_page", "page": page}
+                    result = {"opened": f"the {ra.PAGE_LABELS[page]}"}
             else:
                 # The robot tools hand over to the coded paths, which reply themselves.
                 done = {
-                    "start_trip": lambda: _start_trip(ctx, args),
+                    "start_trip": lambda: _start_trip(ctx, args, text),
                     "manage_schedule": lambda: _manage(ctx, args),
                     "connect_robot": lambda: ra._connect(ctx),
                     "disconnect_robot": lambda: ra._disconnect(ctx),
@@ -606,7 +697,8 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
     if everything and not drafting:
         # Plain conversation: nothing to keep between messages.
         if tab_action and reply in ("", NOTHING_DONE):
-            reply = f"Opened the {ra.TAB_LABELS[tab_action['tab']]} tab."
+            reply = (f"Opened the {ra.PAGE_LABELS[tab_action['page']]}." if tab_action["type"] == "open_page"
+                     else f"Opened the {ra.TAB_LABELS[tab_action['tab']]} tab.")
         elif reply == NOTHING_DONE:
             reply = ("I haven't done anything yet. Tell me what you'd like, such as where to send the robot "
                      "or which schedule to change, and I'll take care of it.")
@@ -625,8 +717,48 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
             question = QUESTION_AFTER_READ_BACK if not missing else QUESTIONS[missing[0]]
             reply = f"I haven't created it yet. {question}" if reply else question
         asked = _asking({**state, "proposed": still_proposed}, reply)
+        # Say what this message changed, so an edit made while a question is open isn't silent.
+        # The question re-asked after a side trip stays without it.
+        asked.reply = _with_changes(ctx, start_draft, state["draft"], reply,
+                                    QUESTIONS[missing[0]] if missing else QUESTION_AFTER_READ_BACK)
     asked.action = tab_action
     return asked
+
+
+_NEW_SCHEDULE_RE = re.compile(
+    r"\b(new|another|different|other|second|fresh|start (over|again)|from scratch|scrap|"
+    r"(create|make|set up|start|add) (a|an))\b",
+    re.I,
+)
+
+# The model's own "Got it" or "I've added the corridor." in front of the code's confirmation.
+_ACK_WORD_RE = re.compile(r"^(?:got it|okay|ok|sure|alright|all right|great|perfect|noted|understood)\b[,.!]?\s*", re.I)
+_ACK_SENTENCE_RE = re.compile(
+    r"^(?:I'?ve|I have)\s+(?:now\s+|just\s+|also\s+)?(?:updated|added|removed|changed|set|renamed|included|"
+    r"replaced|dropped|switched|made)\b[^.!?]*[.!]\s*",
+    re.I,
+)
+
+
+def _as_rule_plan(draft: dict[str, Any]) -> dict[str, Any]:
+    """The draft in the rule-based flow's shape, for its wording of what changed."""
+    return {"intent": "create_schedule", "name": draft.get("name"),
+            "waypoints": [{"id": point_id} for point_id in draft.get("waypoints") or []],
+            "time": draft.get("time"), "weekdays": draft.get("weekdays") or [], "capture": draft.get("capture") or []}
+
+
+def _with_changes(ctx: ra._Context, before: dict[str, Any], after: dict[str, Any], reply: str,
+                  question: str) -> str:
+    """'Got it, route kitchen → corridor. What time should it run?': the change, said by the code.
+    `question` is asked when the model's reply was nothing but its own note of the change."""
+    changes = ra._describe_changes(ctx, _as_rule_plan(before), _as_rule_plan(after), None)
+    if not changes:
+        return reply
+    rest = _ACK_WORD_RE.sub("", reply.strip(), count=1)
+    while (shorter := _ACK_SENTENCE_RE.sub("", rest, count=1)) != rest:
+        rest = shorter
+    rest = rest.strip() or question
+    return f"Got it, {changes}. {rest[:1].upper()}{rest[1:]}"
 
 
 def _unavailable_asked(ctx: ra._Context, text: str) -> list[str]:

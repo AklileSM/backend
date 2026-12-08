@@ -632,6 +632,10 @@ class RobotAssistantMessageRequest(BaseModel):
     mission_id: str | None = Field(default=None, max_length=36)
     # Recent turns, oldest first, so conversational replies can follow the chat.
     history: list[dict[str, str]] = Field(default_factory=list, max_length=20)
+    # The app page the person is on (robot_assistant.PAGE_LABELS), so "open X" knows where they are.
+    page: str | None = Field(
+        default=None, pattern=r"^(home|files|robots|compare|room_explorer|profile|admin|other)$"
+    )
 
 
 class RobotAssistantMessageResponse(BaseModel):

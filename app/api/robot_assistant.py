@@ -32,6 +32,7 @@ def post_robot_assistant_message(
         event=payload.event,
         history=payload.history,
         mission_id=payload.mission_id,
+        page=payload.page,
     )
     return RobotAssistantMessageResponse(
         reply=result.reply, state=result.state, action=result.action, draft=result.draft

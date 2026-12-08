@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from datetime import date
 from unittest import mock
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
@@ -62,6 +63,7 @@ class ScheduleAgentTests(unittest.TestCase):
         self.model = ScriptedModel()
         self.state = None
         self.result = None
+        self.history: list[dict[str, str]] = []
 
     def tearDown(self) -> None:
         self.db.close()
@@ -73,9 +75,11 @@ class ScheduleAgentTests(unittest.TestCase):
             db=self.db, user=self.operator, project_slug="demo", robot_id="robot-1", message=message,
             state=self.state, timezone="Asia/Dubai", robot_connected=True, voice=voice,
             parser=lambda _message, _question: {"intent": "unknown"},
-            chatter=lambda *_args: None, agent_model=self.model,
+            chatter=lambda *_args: None, agent_model=self.model, history=self.history,
         )
         self.state = self.result.state
+        self.history = (self.history + [{"role": "user", "text": message},
+                                        {"role": "assistant", "text": self.result.reply}])[-8:]
         return self.result.reply
 
     def schedules(self) -> list[RobotMissionSchedule]:
@@ -93,7 +97,8 @@ class ScheduleAgentTests(unittest.TestCase):
 
     def test_conversation_reads_back_then_creates(self) -> None:
         self.assertEqual(self.say("create a schedule called sketch", tool("set_fields", name="sketch"),
-                                  text("Which waypoints should it visit?")), "Which waypoints should it visit?")
+                                  text("Which waypoints should it visit?")),
+                         'Got it, named "Sketch". Which waypoints should it visit?')
         self.assertEqual(self.state["intent"], assistant_agent.INTENT)
         self.assertEqual(self.result.draft["name"], "Sketch")
 
@@ -146,8 +151,9 @@ class ScheduleAgentTests(unittest.TestCase):
         self.assertEqual(self.schedules(), [])
 
     def test_bad_values_come_back_as_problems_and_stay_out_of_the_draft(self) -> None:
-        self.say("create a schedule", tool("set_fields", name="sketch", waypoints=["main chat room"], time="7",
-                                          weekdays=["Funday"]), text("Which waypoint?"))
+        self.say("create a schedule at the main chat room at 7 on Funday",
+                 tool("set_fields", name="sketch", waypoints=["main chat room"], time="7", weekdays=["Funday"]),
+                 text("Which waypoint?"))
         problems = " ".join(self.model.tool_results()[0]["problems"])
         self.assertIn('no waypoint called "main chat room"', problems)
         self.assertIn("07:00 or 19:00", problems)
@@ -178,7 +184,102 @@ class ScheduleAgentTests(unittest.TestCase):
         self.say("create a schedule called x", tool("set_fields", name="x"), text("Which waypoints?"))
         reply = self.say("room1 and lobby", tool("set_fields", waypoints=["room1", "lobby"]),
                          text("I've added room1 and lobby. What time?"))
-        self.assertEqual(reply, "I've added room1 and lobby. What time?")
+        # Not replaced as a false claim; the code's own note of the change takes its place.
+        self.assertEqual(reply, "Got it, route room1 → lobby. What time?")
+
+    # --- saying what a message changed -----------------------------------------------------
+
+    def draft_kitchen_on_wednesday_and_friday(self) -> None:
+        self.say("create a schedule called demo on wednesday and friday",
+                 tool("set_fields", name="demo", weekdays=["Wednesday", "Friday"]), text("Which waypoints?"))
+        self.say("kitchen, only pictures", tool("set_fields", waypoints=["kitchen"], capture=["image"]),
+                 text("What time should the schedule run?"))
+
+    def test_an_edit_while_the_time_is_asked_is_confirmed(self) -> None:
+        self.draft_kitchen_on_wednesday_and_friday()
+        reply = self.say("actually also include lobby", tool("set_fields", waypoints=["kitchen", "lobby"]),
+                         text("What time should the schedule run?"))
+        self.assertEqual(reply, "Got it, route kitchen → lobby. What time should the schedule run?")
+
+    def test_several_edits_are_confirmed_together(self) -> None:
+        self.draft_kitchen_on_wednesday_and_friday()
+        reply = self.say("remove wednesday and add saturday and monday. also change the name to Demo two",
+                         tool("set_fields", name="Demo two", weekdays=["Friday", "Saturday", "Monday"]),
+                         text("What time should the schedule run?"))
+        self.assertEqual(reply, 'Got it, named "Demo two", on Monday, Friday and Saturday. '
+                                "What time should the schedule run?")
+
+    def test_a_day_the_model_drops_while_adding_and_removing_is_kept(self) -> None:
+        # Live, gemma4:26b turned Wednesday and Friday, "remove wednesday and add saturday and monday"
+        # into Monday and Saturday, or Friday and Saturday. The words decide.
+        for model_days in (["Monday", "Saturday"], ["Friday", "Saturday"]):
+            with self.subTest(model_days=model_days):
+                self.draft_kitchen_on_wednesday_and_friday()
+                reply = self.say("okay remove wedensday and add saturday and monday. also change the name to Demo two",
+                                 tool("set_fields", name="Demo two", weekdays=model_days), text("What time?"))
+                self.assertEqual(reply, 'Got it, named "Demo two", on Monday, Friday and Saturday. What time?')
+                self.state = None
+
+    def test_days_edited_from_the_words(self) -> None:
+        cases = [
+            ("add sunday to the days", ["Sunday"], [2, 4, 6]),
+            ("remove it from wednesday", ["Monday"], [4]),
+            ("friday too but not wednesday", ["Friday"], [4]),  # "too" after the day: the model's call
+            ("add thursday instead of wednesday", ["Thursday", "Friday", "Wednesday"], [3, 4]),
+            ("monday and tuesday", ["Monday", "Tuesday"], [0, 1]),  # a plain list replaces
+            ("make it monday, and also add friday", ["Monday", "Friday"], [0, 4]),
+        ]
+        for said, model_days, expected in cases:
+            with self.subTest(said=said):
+                self.state = None
+                self.draft_kitchen_on_wednesday_and_friday()
+                self.say(said, tool("set_fields", weekdays=model_days), text("What time?"))
+                self.assertEqual(self.state["draft"]["weekdays"], expected)
+
+    def test_a_rename_is_not_taken_as_a_new_schedule(self) -> None:
+        self.draft_kitchen_on_wednesday_and_friday()
+        reply = self.say("okay remove wedensday and add saturday and monday. also change the name to Demo two",
+                         tool("set_fields", start_over=True, name="Demo two", weekdays=["Monday", "Saturday"]),
+                         text("Which waypoints?"))
+        draft = self.state["draft"]
+        self.assertEqual((draft["name"], draft["weekdays"], draft["capture"]), ("Demo two", [0, 4, 5], ["image"]))
+        self.assertEqual(len(draft["waypoints"]), 1)
+        self.assertEqual(reply, 'Got it, named "Demo two", on Monday, Friday and Saturday. Which waypoints?')
+
+    def test_misspelt_days_are_read(self) -> None:
+        self.assertEqual(assistant_agent._days_named("remove wedensday and thurs"), {2, 3})
+        self.assertEqual(assistant_agent._days_named("today at midday, someday, weekly, holiday"), set())
+
+    def test_the_models_own_note_of_the_change_is_not_repeated(self) -> None:
+        self.draft_kitchen_on_wednesday_and_friday()
+        for model_reply, expected in [
+            ("Got it, I've added the lobby. What time should it run?", "What time should it run?"),
+            ("I've updated the waypoints to include the lobby.", "What time should it run?"),
+            ("Okay, what time?", "What time?"),
+        ]:
+            with self.subTest(model_reply=model_reply):
+                self.state = {**self.state, "draft": {**self.state["draft"], "waypoints": self.state["draft"]["waypoints"][:1]}}
+                reply = self.say("add the lobby", tool("set_fields", waypoints=["kitchen", "lobby"]), text(model_reply))
+                self.assertEqual(reply, f"Got it, route kitchen → lobby. {expected}")
+
+    def test_nothing_changed_means_no_confirmation(self) -> None:
+        self.draft_kitchen_on_wednesday_and_friday()
+        self.assertEqual(self.say("what's a 360 image?", text("A photo of the whole room. What time should it run?")),
+                         "A photo of the whole room. What time should it run?")
+
+    def test_a_problem_is_still_said_after_the_confirmation(self) -> None:
+        self.draft_kitchen_on_wednesday_and_friday()
+        reply = self.say("add the roof terrace and sunday",
+                         tool("set_fields", waypoints=["kitchen", "roof terrace"], weekdays=["Wednesday", "Friday", "Sunday"]),
+                         text("There's no waypoint called roof terrace. Which one did you mean?"))
+        self.assertEqual(reply, "Got it, on Wednesday, Friday and Sunday. There's no waypoint called roof terrace. "
+                                "Which one did you mean?")
+        self.assertEqual(len(self.state["draft"]["waypoints"]), 1)
+
+    def test_the_question_asked_again_after_a_side_trip_has_no_confirmation(self) -> None:
+        self.draft_kitchen_on_wednesday_and_friday()
+        self.say("add the lobby", tool("set_fields", waypoints=["kitchen", "lobby"]), text("What time should it run?"))
+        self.assertEqual(self.state["reask"], "What time should it run?")
 
     def test_a_bare_waypoint_is_not_taken_as_the_name(self) -> None:
         self.say("create a schedule", text("What should I call it?"))
@@ -246,7 +347,7 @@ class ScheduleAgentTests(unittest.TestCase):
 
     def test_endless_tool_calls_end_the_turn(self) -> None:
         reply = self.say("create a schedule", *[tool("set_fields", name="x")] * 10)
-        self.assertEqual(reply, "Which waypoints should it visit, in order?")
+        self.assertEqual(reply, 'Got it, named "X". Which waypoints should it visit, in order?')
         self.assertEqual(len(self.model.calls), assistant_agent.MAX_MODEL_CALLS)
 
     # --- read-backs the code makes when the model doesn't -----------------------------------
@@ -283,7 +384,7 @@ class ScheduleAgentTests(unittest.TestCase):
 
     def test_an_empty_answer_gets_one_more_try(self) -> None:
         self.say("create a schedule called x", text(""), tool("set_fields", name="x"), text("Which waypoints?"))
-        self.assertEqual(self.result.reply, "Which waypoints?")
+        self.assertEqual(self.result.reply, 'Got it, named "X". Which waypoints?')
         self.assertEqual(self.model.calls[1][-1]["content"], assistant_agent.NUDGE)
 
     def test_a_side_question_after_the_read_back_keeps_it(self) -> None:
@@ -299,6 +400,27 @@ class ScheduleAgentTests(unittest.TestCase):
         self.assertIsNone(self.state["draft"]["time"])
         self.say("in the morning", tool("set_fields", time="07:00"), text("Which days?"))
         self.assertEqual(self.state["draft"]["time"], "07:00")
+
+    def test_a_time_nobody_said_is_refused(self) -> None:
+        # Live, gemma4:26b filled in 00:00 for this message.
+        self.say("create a schedule called fixcheck at the kitchen on wednesday and friday",
+                 tool("set_fields", name="fixcheck", waypoints=["kitchen"], time="00:00", weekdays=["Wednesday", "Friday"]),
+                 text("What should it capture?"))
+        self.assertIn(assistant_agent.NO_TIME_SAID, self.model.tool_results()[0]["problems"])
+        self.assertIsNone(self.state["draft"]["time"])
+        self.assertEqual(self.state["draft"]["weekdays"], [2, 4])
+
+    def test_a_waypoint_number_is_not_a_time(self) -> None:
+        self.say("create a schedule called x at room 1", tool("set_fields", name="x", waypoints=["room1"], time="01:00"),
+                 text("..."))
+        self.assertIsNone(self.state["draft"]["time"])
+
+    def test_a_time_said_earlier_or_in_words_is_taken(self) -> None:
+        self.say("create a schedule called x for 6pm", tool("set_fields", name="x"), text("Which waypoints?"))
+        self.say("room1", tool("set_fields", waypoints=["room1"], time="18:00"), text("Which days?"))
+        self.assertEqual(self.state["draft"]["time"], "18:00")
+        self.say("make it half past seven in the evening", tool("set_fields", time="19:30"), text("Which days?"))
+        self.assertEqual(self.state["draft"]["time"], "19:30")
 
     # --- around the model ------------------------------------------------------------------
 
@@ -341,6 +463,7 @@ class AllModeTests(ScheduleAgentTests):
     def setUp(self) -> None:
         super().setUp()
         self.connected = True
+        self.history: list[dict[str, str]] = []
 
     def say(self, message: str, *script: dict | None, voice: bool = False) -> str:
         self.model.script = list(script)
@@ -348,13 +471,16 @@ class AllModeTests(ScheduleAgentTests):
             db=self.db, user=self.operator, project_slug="demo", robot_id="robot-1", message=message,
             state=self.state, timezone="Asia/Dubai", robot_connected=self.connected, voice=voice,
             parser=lambda _message, _question: None, chatter=lambda *_args: None,
-            agent_model=self.model, agent_mode="all",
+            agent_model=self.model, agent_mode="all", history=self.history,
         )
         self.state = self.result.state
+        # The browser sends its last 8 turns (useRobotAssistant.ts).
+        self.history = (self.history + [{"role": "user", "text": message},
+                                        {"role": "assistant", "text": self.result.reply}])[-8:]
         return self.result.reply
 
     def add_schedule(self, name: str = "Night patrol") -> RobotMissionSchedule:
-        self.say(f"create a schedule called {name}",
+        self.say(f"create a schedule called {name} at room1 at 6pm on Mondays, photos",
                  tool("set_fields", name=name, waypoints=["room1"], time="18:00", weekdays=["Monday"], capture=["image"]),
                  tool("propose_schedule"))
         self.say("yes", tool("create_schedule", enable=True))
@@ -444,6 +570,63 @@ class AllModeTests(ScheduleAgentTests):
         self.say("cancel the night patrol schedule", tool("manage_schedule", action="delete", schedule="Night patrol"))
         self.assertGreater(len(self.model.calls), calls)
         self.assertEqual(self.state["awaiting"], "confirm_delete")
+
+    def add_running_mission(self) -> RobotMission:
+        mission = RobotMission(
+            robot_user_id=self.robot.id, robot_username=self.robot.username, project_id=self.project.id,
+            requested_by_user_id=self.operator.id, status="running", capture_mode="panorama",
+            capture_date=date(2026, 11, 30), waypoints_json=[{"name": "room1"}],
+        )
+        self.db.add(mission)
+        self.db.commit()
+        return mission
+
+    def test_stop_a_schedule_pauses_it_without_the_model(self) -> None:
+        # As in rule mode: "stop the X schedule" is about the schedule when nothing is running.
+        schedule = self.add_schedule()
+        calls = len(self.model.calls)
+        self.assertEqual(self.say("stop the night patrol schedule"),
+                         'Paused "Night patrol". It won\'t run until you resume it.')
+        self.assertEqual(len(self.model.calls), calls)
+        self.db.refresh(schedule)
+        self.assertFalse(schedule.enabled)
+
+    def test_a_short_cancel_naming_a_schedule_asks_to_delete_it(self) -> None:
+        self.add_schedule()
+        calls = len(self.model.calls)
+        self.assertEqual(self.say("cancel night patrol"), "Delete the schedule \"Night patrol\"? It can't be undone.")
+        self.assertEqual(len(self.model.calls), calls)
+        self.assertEqual(len(self.schedules()), 1)
+
+    def test_stop_naming_a_schedule_still_stops_a_running_capture(self) -> None:
+        # A stop never gets less likely to stop the robot: with a capture running, it goes to the robot.
+        schedule = self.add_schedule()
+        mission = self.add_running_mission()
+        calls = len(self.model.calls)
+        self.assertEqual(self.say("stop the night patrol schedule"),
+                         "Stopping. The robot will cancel the capture and return to its start.")
+        self.assertEqual(len(self.model.calls), calls)
+        self.db.refresh(mission)
+        self.db.refresh(schedule)
+        self.assertEqual(mission.status, "cancel_requested")
+        self.assertTrue(schedule.enabled)
+
+    def test_stop_it_after_schedule_talk_still_stops_a_running_capture(self) -> None:
+        self.add_schedule()
+        mission = self.add_running_mission()
+        self.history = [{"role": "user", "text": "is the night patrol schedule on?"},
+                        {"role": "assistant", "text": "Yes, the Night patrol schedule is on."}]
+        self.assertEqual(self.say("stop it"), "Stopping. The robot will cancel the capture and return to its start.")
+        self.db.refresh(mission)
+        self.assertEqual(mission.status, "cancel_requested")
+
+    def test_stop_while_drafting_a_schedule_cancels_the_draft(self) -> None:
+        self.say("create a schedule called sketch", tool("set_fields", name="sketch"), text("Which waypoints?"))
+        calls = len(self.model.calls)
+        self.assertEqual(self.say("stop"), "OK, cancelled.")
+        self.assertEqual(len(self.model.calls), calls)
+        self.assertIsNone(self.state)
+        self.assertEqual(self.schedules(), [])
 
     # --- conversation ----------------------------------------------------------------------
 

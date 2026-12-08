@@ -373,6 +373,46 @@ TAB_IDS = {"route": "route", "routes": "route", "schedule": "schedules", "schedu
            "map": "live", "maps": "live", "history": "history"}
 TAB_LABELS = {"route": "Route", "schedules": "Schedules", "progress": "Progress", "live": "Live map", "history": "History"}
 
+# Pages of the app the assistant can open from anywhere ("open the files page"). Only the id goes
+# to the browser, which owns the addresses; nothing here moves the robot. Pages outside the app's
+# frame (the project list, project settings) aren't here: the chat isn't on them.
+PAGE_LABELS = {
+    "home": "project home page",
+    "files": "Files page",
+    "robots": "Robot missions page",
+    "compare": "Compare view",
+    "room_explorer": "Room explorer",
+    "profile": "Profile page",
+    "admin": "Admin panel",
+}
+ADMIN_PAGES = {"admin"}
+# How people name each page. A name that could mean a place on site or something the robot does
+# ("home", "robot") only counts with "page", "view" or "screen" after it.
+PAGE_NAMES = {
+    "project home": "home", "home": "home", "dashboard": "home", "overview": "home",
+    "files": "files", "file": "files", "file browser": "files", "project files": "files",
+    "robot missions": "robots", "robot manager": "robots", "robot": "robots", "robots": "robots",
+    "missions": "robots",
+    "compare": "compare", "comparison": "compare",
+    "room explorer": "room_explorer", "rooms": "room_explorer", "explorer": "room_explorer",
+    "profile": "profile", "account": "profile",
+    "admin": "admin", "admin panel": "admin", "administration": "admin",
+}
+_NEEDS_PAGE_WORD = {"home", "dashboard", "overview", "robot", "robots", "missions", "rooms", "explorer", "file",
+                    "account"}
+_PAGE_RE = re.compile(
+    r"\b(?:open|show(?: me)?|go to|take me to|bring me to|bring up|switch to|navigate to|head to|jump to)\s+"
+    r"(?:the\s+|my\s+|our\s+)?(?P<name>"
+    + "|".join(re.escape(name).replace(r"\ ", r"\s+") for name in sorted(PAGE_NAMES, key=len, reverse=True))
+    + r")(?P<word>\s+(?:page|view|screen|panel|section)s?)?\b",
+    re.I,
+)
+# Words that make "go to the files" a trip for the robot rather than a page, when "files" is
+# also a waypoint.
+_POLITE_ASK_RE = re.compile(r"^\s*(?:please\s+)?(?:can|could|would|will)\s+you\b", re.I)
+_TRIP_WORD_RE = re.compile(r"\b(robot|send|drive|walk|capture|captures|photos?|pictures?|images?|scans?|360|"
+                           r"panoramas?|point ?clouds?|lidar|3d)\b", re.I)
+
 _IMAGE_RE = re.compile(r"\b(images?|photos?|photographs?|photograph|pictures?|pics?|panoramas?|panos?|360)\b", re.I)
 _POINTCLOUD_RE = re.compile(r"\b(point ?clouds?|lidar|3d|pcd|depth)\b", re.I)
 _BOTH_RE = re.compile(r"\b(both|everything|all of (it|them)|all)\b", re.I)
@@ -658,6 +698,8 @@ class _Context:
     # "off", "schedules" or "all", and the model call it uses.
     agent_mode: str = "off"
     agent_model: Any = None
+    # The app page the person is looking at (a PAGE_LABELS id, or "other"); None when not sent.
+    page: str | None = None
 
     @property
     def list_limit(self) -> int:
@@ -1003,6 +1045,7 @@ def _facts(ctx: _Context, state: dict[str, Any] | None) -> str:
     lines = [
         f"Current local time: {now:%A %d %B %Y, %H:%M} ({ctx.timezone}).",
         f"Project: {ctx.project.name}.",
+        *([page_fact(ctx)] if ctx.page else []),
         f"Robot: {ctx.robot_id}, {'connected' if ctx.robot_connected else 'not connected'}.",
         f"Robot activity: {'a capture is ' + mission.status.replace('_', ' ') if mission else 'idle'}.",
         f"What the robot can capture right now: {capture_options(ctx)}",
@@ -1662,6 +1705,61 @@ def _tab_requests(ctx: _Context, text: str) -> tuple[list[str], str]:
     return unique, remainder
 
 
+def page_fact(ctx: _Context) -> str:
+    label = PAGE_LABELS.get(ctx.page or "")
+    return f"The user is looking at the {label}." if label else "The user is looking at another page of the app."
+
+
+@dataclass
+class _PageRequest:
+    page: str
+    match: re.Match
+    # The waypoint the page's name also names, when it's unclear which one they mean.
+    clash: RobotCapturePoint | None = None
+
+
+def _page_request(ctx: _Context, text: str) -> _PageRequest | None:
+    """The app page a message asks to open ("take me to the files page"), if any."""
+    if _QUESTION_RE.search(text) and not _POLITE_ASK_RE.match(text):
+        return None  # "how do I open the files page?" is a question; "can you open it?" is a request
+    for match in _PAGE_RE.finditer(text):
+        name = re.sub(r"\s+", " ", match.group("name").lower())
+        if name in _NEEDS_PAGE_WORD and not match.group("word"):
+            continue
+        point = None if match.group("word") else match_points(name, ctx.points)[0]
+        if point is not None and _TRIP_WORD_RE.search(text):
+            # "go to the files and take a photo": the files waypoint, as before pages existed.
+            return None
+        return _PageRequest(page=PAGE_NAMES[name], match=match, clash=point)
+    return None
+
+
+def _open_page(ctx: _Context, page: str, state: dict[str, Any] | None) -> AssistantResult:
+    label = PAGE_LABELS[page]
+    if page in ADMIN_PAGES and not getattr(ctx.user, "is_admin", False):
+        return AssistantResult(reply=f"Only admins can open the {label}.", state=state)
+    if ctx.page == page:
+        reply = f"You're on the {label} already."
+        action = None
+    else:
+        reply = f"Opened the {label}."
+        action = {"type": "open_page", "page": page}
+    if state and (state.get("reask") or state.get("question")):
+        reply = f"{reply} {state.get('reask') or state['question']}"
+    return AssistantResult(reply=reply, state=state, action=action)
+
+
+def _page_or_waypoint(request: _PageRequest, state: dict[str, Any] | None) -> AssistantResult:
+    """A name that is both a page and a waypoint: ask, so the robot never moves on a guess."""
+    label = PAGE_LABELS[request.page]
+    point = request.clash.name
+    return AssistantResult(
+        reply=f'Do you mean the {label}, or should the robot go to the {point} waypoint? '
+              f'Say "open the {label}" or "send the robot to {point}".',
+        state=state,
+    )
+
+
 def _open_and_offer(tabs: list[str]) -> AssistantResult:
     first, rest = tabs[0], tabs[1:]
     reply = f"Opened the {TAB_LABELS[first]} tab."
@@ -2250,9 +2348,19 @@ def _answer(ctx: _Context, state: dict[str, Any], text: str, parsed: _LazyParse)
 def _agent_turn(ctx: _Context, state: dict[str, Any] | None, text: str) -> AssistantResult | None:
     """'all' mode. Stop, a plain cancel and answers to a coded question (connect? delete? enable?)
     don't wait for the model; everything else is the model's. None: the model can't be reached."""
-    if _STOP_RE.search(text) and not _QUESTION_RE.search(text):
+    stopping = bool(_STOP_RE.search(text)) and not _QUESTION_RE.search(text)
+    short_cancel = bool(_CANCEL_RE.search(text)) and len(text.split()) <= 3
+    awaiting = state.get("awaiting") if state else None
+    if ((stopping or short_cancel) and awaiting not in ("name", "confirm_delete", "schedule_choice", "agent")
+            and _active_mission(ctx) is None):
+        # "stop the demo schedule" pauses it, as in rule mode. Only while the robot isn't running a
+        # capture, though: then a stop goes to the robot, so it never gets less likely to stop it.
+        managed = _schedule_request(ctx, state, text)
+        if managed is not None:
+            return _manage_schedule(ctx, state, *managed)
+    if stopping:
         return _stop(ctx, state, text)
-    if _CANCEL_RE.search(text) and len(text.split()) <= 3:
+    if short_cancel:
         if state and not _CONNECTION_WORD_RE.search(text) and state.get("awaiting") != "connect_wait":
             return _done("OK, cancelled.")
         return _stop(ctx, state, text)
@@ -2301,13 +2409,16 @@ def handle_message(
     mission_id: str | None = None,
     agent_model: Any = None,
     agent_mode: str | None = None,
+    page: str | None = None,
 ) -> AssistantResult:
     """`agent_model` stands in for the agent's model in tests; passing one without `agent_mode`
-    means "schedules". `agent_mode` overrides the ASSISTANT_AGENT setting."""
+    means "schedules". `agent_mode` overrides the ASSISTANT_AGENT setting. `page` is the app page
+    the person is on."""
     result = _handle_message(
         db=db, user=user, project_slug=project_slug, robot_id=robot_id, message=message, state=state,
         timezone=timezone, robot_connected=robot_connected, voice=voice, event=event, history=history,
         parser=parser, chatter=chatter, mission_id=mission_id, agent_model=agent_model, agent_mode=agent_mode,
+        page=page,
     )
     result.draft = draft_of(result.state)
     return result
@@ -2372,11 +2483,12 @@ def _handle_message(
     connect_ok: bool = False,
     agent_model: Any = None,
     agent_mode: str | None = None,
+    page: str | None = None,
 ) -> AssistantResult:
     call = dict(db=db, user=user, project_slug=project_slug, robot_id=robot_id, message=message, state=state,
                 timezone=timezone, robot_connected=robot_connected, voice=voice, event=event, history=history,
                 parser=parser, chatter=chatter, mission_id=mission_id, connect_ok=connect_ok,
-                agent_model=agent_model, agent_mode=agent_mode)
+                agent_model=agent_model, agent_mode=agent_mode, page=page)
     project = db.scalar(select(Project).where(Project.slug == project_slug))
     if project is None:
         return _done("Pick a project first.")
@@ -2406,8 +2518,9 @@ def _handle_message(
         chatter=chatter or chat_with_llm,
         connect_ok=connect_ok,
         captures=capture_capabilities(presence),
+        page=page,
     )
-    ctx.agent_mode = agent_mode or ("schedules" if agent_model is not None else assistant_agent.mode())
+    ctx.agent_mode =agent_mode or ("schedules" if agent_model is not None else assistant_agent.mode())
     ctx.agent_model = agent_model or (assistant_agent.chat_with_tools if ctx.agent_mode != "off" else None)
     state = dict(state) if state else None
 
@@ -2439,6 +2552,26 @@ def _handle_message(
             return AssistantResult(reply="I didn't hear anything.", state=state)
 
         awaiting = state.get("awaiting") if state else None
+        # Opening a page of the app is decided here, in every mode, before any model: a name that is
+        # both a page and a waypoint is asked about, never guessed. Stops and cancels go on as before.
+        stopping = _STOP_RE.search(text) and not _QUESTION_RE.search(text)
+        page_request = None if stopping or _CANCEL_RE.search(text) else _page_request(ctx, text)
+        if page_request is not None:
+            if page_request.clash is not None:
+                return _page_or_waypoint(page_request, state)
+            rest = _POLITE_ASK_RE.sub("", _remainder(text, page_request.match)).strip(" ?.!,")
+            if len(rest.split()) < 2:
+                return _open_page(ctx, page_request.page, state)
+            # "open the files page and connect the robot": the rest is its own request.
+            opened = _open_page(ctx, page_request.page, None)
+            inner = _handle_message(**{**call, "message": rest})
+            if inner.action is not None and opened.action is not None:
+                # One action per reply: what the rest did wins, and the page is offered instead.
+                label = PAGE_LABELS[page_request.page]
+                return AssistantResult(reply=f'{inner.reply} Say "open the {label}" when you want it.'.strip(),
+                                       state=inner.state, action=inner.action)
+            return AssistantResult(reply=f"{opened.reply} {inner.reply}".strip(), state=inner.state,
+                                   action=inner.action or opened.action)
         if ctx.agent_mode == "all":
             answered = _agent_turn(ctx, state, text)
             if answered is not None:
