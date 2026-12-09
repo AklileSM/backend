@@ -39,7 +39,8 @@ from app.api.robot_missions import (
 )
 from app.config import get_settings
 from app.models import (
-    Project, Room, RobotCapturePoint, RobotCommand, RobotMission, RobotMissionSchedule, RobotPresence, User,
+    Project, ProjectMember, Room, RobotCapturePoint, RobotCommand, RobotMission, RobotMissionSchedule, RobotPresence,
+    User,
 )
 from app.services.robot_capabilities import SUPPORTED_OUTPUTS, capture_capabilities
 from app.schemas import (
@@ -497,6 +498,21 @@ def _explicit_days(text: str) -> set[int]:
     return days
 
 
+_EVERY_DAY_RE = re.compile(
+    r"\b(every ?day|everyday|daily|each day|all week|all days|all the days|every single day|seven days|7 days)\b", re.I)
+
+
+def weekday_clash(text: str) -> list[int] | None:
+    """The days named next to "every day" ("Monday, Tuesday and Sunday … everyday"), so the two can be
+    asked about; None when they don't clash. An edit ("every day instead of Monday") is no clash."""
+    positive = _EXCEPT_RE.split(text, maxsplit=1)[0]
+    if not _EVERY_DAY_RE.search(positive) or re.search(
+            rf"{_ADD_RE.pattern}|{_REMOVE_RE.pattern}|\b(instead of|rather than)\b", text, re.I):
+        return None
+    named = _explicit_days(positive)
+    return sorted(named) if named and len(named) < 7 else None
+
+
 def parse_weekdays(text: str) -> list[int] | None:
     """Read weekdays straight from the words, or None when the text names none."""
     parts = _EXCEPT_RE.split(text, maxsplit=1)
@@ -504,12 +520,10 @@ def parse_weekdays(text: str) -> list[int] | None:
     negative_text = parts[2] if len(parts) == 3 else ""
 
     days: set[int] = set()
-    if re.search(
-        r"\b(every ?day|everyday|daily|each day|all week|all days|all the days|every single day|seven days|7 days|"
-        r"(every|each) (morning|afternoon|evening|night))\b",
-        positive_text,
-        re.I,
-    ):
+    named = _explicit_days(positive_text)
+    if _EVERY_DAY_RE.search(positive_text) or (
+            # "Monday and Friday every evening" means those two days, not every day.
+            not named and re.search(r"\b(every|each) (morning|afternoon|evening|night)\b", positive_text, re.I)):
         days = set(range(7))
     if re.search(r"\b(weekdays|work ?days|working days|every weekday)\b", positive_text, re.I):
         days |= set(range(5))
@@ -1705,6 +1719,17 @@ def _tab_requests(ctx: _Context, text: str) -> tuple[list[str], str]:
     return unique, remainder
 
 
+def project_robots(ctx: _Context) -> list[str]:
+    """Usernames of the robots added to the project (its robot members), the chat's own marked."""
+    names = ctx.db.scalars(
+        select(User.username)
+        .join(ProjectMember, ProjectMember.user_id == User.id)
+        .where(ProjectMember.project_id == ctx.project.id, User.is_robot == True)  # noqa: E712
+        .order_by(User.username.asc())
+    ).all()
+    return [f"{name} (the one this chat uses)" if name == ctx.robot_id else name for name in names]
+
+
 def page_fact(ctx: _Context) -> str:
     label = PAGE_LABELS.get(ctx.page or "")
     return f"The user is looking at the {label}." if label else "The user is looking at another page of the app."
@@ -1913,6 +1938,45 @@ def _open_room(ctx: _Context, request: _RoomRequest, state: dict[str, Any] | Non
     if state and (state.get("reask") or state.get("question")):
         reply = f"{reply} {state.get('reask') or state['question']}"
     return AssistantResult(reply=reply, state=state, action=action)
+
+
+# A robots-page tab said with "tab", "page", "view" or "screen" after it: nothing else it can mean.
+_NAMED_TAB_RE = re.compile(r"\b(routes?|schedules?|progress|live ?maps?|history)\s+(tab|page|view|screen)s?\b", re.I)
+
+
+# "Go to the progress page and show me what's going on": how the robot is doing, said in code.
+_WHATS_UP_RE = re.compile(r"\bwhat('?s| is) (going on|happening|up)\b|\bhow('?s| is) it going\b", re.I)
+
+
+def _open_tabs(ctx: _Context, state: dict[str, Any] | None, tabs: list[str], rest: str,
+               call: dict[str, Any]) -> AssistantResult:
+    if not rest and len(tabs) > 1 and (not state or state.get("soft")):
+        # Only one tab shows at a time: open the first and offer the next.
+        return _open_and_offer(tabs)
+    if state and state.get("soft"):
+        state = None  # a new tab request ends an open offer ("want me to open X next?")
+    tab = tabs[-1]  # only one tab shows at a time: the last one asked for stays open
+    opened = "Opened the " + ", then the ".join(f"{TAB_LABELS[t]} tab" for t in tabs) + "."
+    action = {"type": "open_tab", "tab": tab}
+    if rest and (_WHATS_UP_RE.search(rest) or _STATUS_RE.search(rest)):
+        return AssistantResult(reply=f"{opened} {_status_reply(ctx)}", state=state, action=action)
+    # "open schedules and create a schedule named demo1": the rest is its own request.
+    if rest:
+        inner = _handle_message(**{**call, "message": rest, "state": state})
+        if inner.action is not None and inner.action.get("type") in ("open_tab", "open_page"):
+            # The tab they named wins over one the rest seemed to ask for.
+            return AssistantResult(reply=opened, state=inner.state, action=action)
+        if inner.action is not None:
+            # One action per reply: what the rest did wins ("yes delete it and go to the history
+            # page" deletes), and the tab is offered rather than claimed.
+            return AssistantResult(reply=f'{inner.reply} Say "open the {TAB_LABELS[tab]} tab" when you want it.'.strip(),
+                                   state=inner.state, action=inner.action)
+        return AssistantResult(reply=f"{opened} {inner.reply}".strip(), state=inner.state,
+                               action={"type": "open_tab", "tab": tab})
+    reply = opened
+    if state and (state.get("reask") or state.get("question")):
+        reply = f"{reply} {state.get('reask') or state['question']}"
+    return AssistantResult(reply=reply, state=state, action={"type": "open_tab", "tab": tab})
 
 
 def _open_and_offer(tabs: list[str]) -> AssistantResult:
@@ -2728,6 +2792,13 @@ def _handle_message(
                                        state=inner.state, action=inner.action)
             return AssistantResult(reply=f"{opened.reply} {inner.reply}".strip(), state=inner.state,
                                    action=inner.action or opened.action)
+        # A tab named as one ("go to the history page", "open the progress tab") is opened here too,
+        # before any model: left to the model it was sometimes only answered "OK.".
+        if not holding and awaiting != "name" and _NAMED_TAB_RE.search(text) and (
+                not _QUESTION_RE.search(text) or _POLITE_ASK_RE.match(text)):
+            tabs, rest = _tab_requests(ctx, text)
+            if tabs:
+                return _open_tabs(ctx, state, tabs, rest, call)
         page_request = None if holding else _page_request(ctx, text)
         if page_request is not None:
             if page_request.clash is not None:
@@ -2767,23 +2838,8 @@ def _handle_message(
             return _stop(ctx, state, text)
 
         tabs, rest = _tab_requests(ctx, text)
-        if tabs and not rest and len(tabs) > 1 and (not state or state.get("soft")):
-            # Only one tab shows at a time: open the first and offer the next.
-            return _open_and_offer(tabs)
-        if tabs and state and state.get("soft"):
-            state = None  # a new tab request ends an open offer ("want me to open X next?")
         if tabs:
-            tab = tabs[-1]  # only one tab shows at a time: the last one asked for stays open
-            opened = "Opened the " + ", then the ".join(f"{TAB_LABELS[t]} tab" for t in tabs) + "."
-            # "open schedules and create a schedule named demo1": the rest is its own request.
-            if rest:
-                inner = _handle_message(**{**call, "message": rest})
-                return AssistantResult(reply=f"{opened} {inner.reply}".strip(), state=inner.state,
-                                       action=inner.action or {"type": "open_tab", "tab": tab})
-            reply = opened
-            if state and (state.get("reask") or state.get("question")):
-                reply = f"{reply} {state.get('reask') or state['question']}"
-            return AssistantResult(reply=reply, state=state, action={"type": "open_tab", "tab": tab})
+            return _open_tabs(ctx, state, tabs, rest, call)
 
         parsed = _LazyParse(parser or parse_with_llm, text, (state.get("reask") or state.get("question")) if state else None)
         if awaiting:

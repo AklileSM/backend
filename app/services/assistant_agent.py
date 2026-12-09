@@ -343,6 +343,16 @@ def _check_weekdays(values: list[Any], said: str = "", current: list[int] | None
         if not found:
             return None, [f'"{value}" is not a day of the week.']
         days.update(found)
+    clash = ra.weekday_clash(said)
+    if clash:
+        # "Monday, Tuesday and Sunday … everyday": the code picked every day here once and the model
+        # later switched back. Which one is the person's call.
+        named = ra.describe_days(clash)
+        # Asking anything else first here made the model skip this question.
+        return None, [f'The user said both {named} and every day. Ask which days they want: {named}, or every day.']
+    if current and sorted(days) != sorted(current) and not _days_named(said) and not _DAY_GROUP_RE.search(said):
+        # Days only change when the person names days: a message about the waypoints once changed them.
+        return None, [f"The user didn't mention days in that message, so the days stay {ra.describe_days(current)}."]
     edited = _days_after_edit(current or [], said)
     if edited is not None:
         return edited, []
@@ -510,6 +520,14 @@ def _schedule_line(schedule) -> str:
     return f"{schedule.name} ({when}, {'on' if schedule.enabled else 'paused'})"
 
 
+_ROBOTS_ASKED_RE = re.compile(r"\b(robots?|go2w\w*|devices?|authenticated|registered|paired)\b", re.I)
+
+
+def _robots_line(robots: list[str]) -> str:
+    return (f"Robots added to this project ({len(robots)}): {', '.join(robots) if robots else 'none'}. "
+            "The robot picker in the chat switches between them.")
+
+
 def _listed_rooms(ctx: ra._Context, waypoints: list[str], said: str, drafting: bool) -> list[str]:
     """Rooms the model is told about, only when the message is about looking at something. Shown
     beside the waypoints otherwise, room names pull the model away from the robot: "go to room 2 and
@@ -541,6 +559,9 @@ def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str 
         schedules = [_schedule_line(s) for s in ra._schedules(ctx)]
         lines += [
             f"Robot: {ctx.robot_id}, {connection}.",
+            # Only when asked about robots: an extra line here changed how the model reads other
+            # requests ("scan it" in a new schedule stopped meaning a point cloud).
+            *([_robots_line(ra.project_robots(ctx))] if _ROBOTS_ASKED_RE.search(said) else []),
             f"Robot status: {ra._status_reply(ctx)}",
             f"Schedules ({len(schedules)}): {'; '.join(schedules) if schedules else 'none'}.",
         ]

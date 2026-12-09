@@ -6,17 +6,17 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 from app.models import Room
 from tests.test_assistant_agent import text, tool
-from tests.test_assistant_pages import PageTests
+from tests import test_assistant_pages as page_tests
 
 
 class RoomTests(unittest.TestCase):
     """Rule mode (ASSISTANT_AGENT=off). Borrows the page tests' set-up without re-running their tests."""
 
     mode = "off"
-    setUp_pages = PageTests.setUp
-    tearDown = PageTests.tearDown
-    say = PageTests.say
-    missions = PageTests.missions
+    setUp_pages = page_tests.PageTests.setUp
+    tearDown = page_tests.PageTests.tearDown
+    say = page_tests.PageTests.say
+    missions = page_tests.PageTests.missions
 
     def setUp(self) -> None:
         self.setUp_pages()
@@ -147,7 +147,7 @@ class RoomTests(unittest.TestCase):
         self.assertIsNone(self.opened_room())
 
     def test_stop_still_stops(self) -> None:
-        mission = PageTests.add_running_mission(self)
+        mission = page_tests.PageTests.add_running_mission(self)
         self.say("stop and open room 2")
         self.assertEqual(self.result.action, {"type": "mission_cancelled", "mission_id": mission.id})
 
