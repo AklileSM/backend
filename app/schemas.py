@@ -636,6 +636,10 @@ class RobotAssistantMessageRequest(BaseModel):
     page: str | None = Field(
         default=None, pattern=r"^(home|files|robots|compare|room_explorer|profile|admin|other)$"
     )
+    # What that page shows, so "open the first image" knows which: the Room explorer's room (its
+    # slug) or the Files page's day.
+    view_room: str | None = Field(default=None, max_length=100)
+    view_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
 class RobotAssistantMessageResponse(BaseModel):

@@ -25,6 +25,7 @@ import difflib
 import json
 import logging
 import re
+from datetime import date
 from typing import Any, Callable
 
 import httpx
@@ -137,7 +138,9 @@ ROBOT_TOOLS = [
                                    "(Robot missions), compare, room_explorer, profile or admin (Admin panel)."},
            "room": {"type": "string",
                     "description": "A room of the project as the user named it (\"room 2\"), to open the "
-                                   "Room explorer at it. Only for looking at a room, never for the robot."}},
+                                   "Room explorer at it. Only for looking at a room, never for the robot."},
+           "date": {"type": "string",
+                    "description": "With page files: the day to show, as YYYY-MM-DD."}},
           ["page"]),
 ]
 
@@ -520,6 +523,25 @@ def _schedule_line(schedule) -> str:
     return f"{schedule.name} ({when}, {'on' if schedule.enabled else 'paused'})"
 
 
+_FILES_ASKED_RE = re.compile(r"\b(files?|captures?|captured|uploads?|uploaded|photos?|pictures?|images?|"
+                             r"point ?clouds?|videos?|pdfs?|scans?|dates?|days?)\b", re.I)
+
+
+def _files_lines(ctx: ra._Context) -> list[str]:
+    """The project's files by room and its latest days with captures, for questions about them."""
+    today = f"Today is {ra.assistant_files.say_date(ra._today(ctx))}."
+    if not ra.assistant_files.can_see(ctx.db, ctx.project, ctx.user):
+        return [today, "The user has no access to this project's files."]
+    rooms = ra.assistant_files.room_summaries(ctx.db, ctx.project)
+    days = [ra.assistant_files.say_date(day) for day in ra.assistant_files.recent_days(ctx.db, ctx.project)]
+    return [
+        today,
+        f"Files by room (rooms not listed have none): {'; '.join(rooms) if rooms else 'no files yet'}.",
+        f"Latest days with captures: {', '.join(days) if days else 'none'}. "
+        "To show one, call open_page with page files and that date.",
+    ]
+
+
 _ROBOTS_ASKED_RE = re.compile(r"\b(robots?|go2w\w*|devices?|authenticated|registered|paired)\b", re.I)
 
 
@@ -552,6 +574,10 @@ def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str 
           if everything and (rooms := _listed_rooms(ctx, names, said, any(draft.get(key) for key in FIELDS)))
           else []),
         f"What the robot can capture right now: {ra.capture_options(ctx)}",
+        # Only when asked about the files: an extra line changes how the model reads other requests.
+        *(_files_lines(ctx) if everything and _FILES_ASKED_RE.search(said) and not (
+            ra._ROBOT_DO_RE.search(said) or ra._SCHEDULE_TALK_RE.search(said) or any(draft.get(k) for k in FIELDS))
+          else []),
     ]
     if everything:
         connection = ("connected" if ctx.robot_connected
@@ -735,6 +761,19 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
                 elif rooms:
                     tab_action = {"type": "open_page", "page": "room_explorer", "room": rooms[0]}
                     result = {"opened": f"{ctx.room_label(rooms[0])} in the Room explorer"}
+                elif page == "files" and args.get("date"):
+                    try:
+                        day = date.fromisoformat(str(args["date"]).strip())
+                    except ValueError:
+                        day = None
+                    opened = ra._open_date(ctx, day, None) if day else None
+                    if opened is None:
+                        result = {"error": "date must be YYYY-MM-DD."}
+                    elif opened.action is None:
+                        result = {"error": f"{opened.reply} Tell the user."}
+                    else:
+                        tab_action = opened.action
+                        result = {"opened": opened.reply}
                 elif page not in ra.PAGE_LABELS:
                     result = {"error": f"page must be one of {', '.join(ra.PAGE_LABELS)}."}
                 elif page in ra.ADMIN_PAGES and not getattr(ctx.user, "is_admin", False):
@@ -787,6 +826,10 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
         if reply in ("", NOTHING_DONE):
             question = QUESTION_AFTER_READ_BACK if not missing else QUESTIONS[missing[0]]
             reply = f"I haven't created it yet. {question}" if reply else question
+        clash = ra.weekday_clash(text)
+        if clash and "weekdays" in missing and "every day" not in reply.lower():
+            # Told to ask which days, the model sometimes asked about something else instead.
+            reply = f"Should it run on {ra.describe_days(clash)}, or every day?"
         asked = _asking({**state, "proposed": still_proposed}, reply)
         # Say what this message changed, so an edit made while a question is open isn't silent.
         # The question re-asked after a side trip stays without it.

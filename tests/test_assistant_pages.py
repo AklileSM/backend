@@ -54,6 +54,7 @@ class PageTests(unittest.TestCase):
             state=self.state, timezone="Asia/Dubai", robot_connected=self.connected, voice=False,
             parser=lambda _message, _question: {"intent": "unknown"}, chatter=lambda *_args: None,
             agent_model=self.model if self.mode != "off" else None, agent_mode=self.mode, page=self.page,
+            view_room=getattr(self, "view_room", None), view_date=getattr(self, "view_date", None),
         )
         self.state = self.result.state
         return self.result.reply

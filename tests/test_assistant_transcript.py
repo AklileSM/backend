@@ -54,7 +54,7 @@ class SiteTranscriptTests(unittest.TestCase):
         reply = self.say("go to the progress page and show me where the robot is", tool("open_tab", tab="live"),
                          text(""))
         self.assertEqual(self.tab(), "progress")
-        self.assertEqual(reply, "Opened the Progress tab.")
+        self.assertEqual(reply, 'Opened the Progress tab. Say "open the Live map tab" when you want it.')
 
     def test_the_rest_of_a_tab_request_still_goes_through(self) -> None:
         reply = self.say("open the history tab and tell me a joke", text("Why did the robot cross the site?"))
@@ -109,6 +109,14 @@ class SiteTranscriptTests(unittest.TestCase):
         self.say("just those three days", tool("set_fields", weekdays=["Monday", "Tuesday", "Sunday"]),
                  text("Which waypoints?"))
         self.assertEqual(self.state["draft"]["weekdays"], [0, 1, 6])
+
+    def test_the_days_question_is_asked_even_when_the_model_skips_it(self) -> None:
+        reply = self.say(self.CLASH,
+                         tool("set_fields", name="college demo free", time="00:00",
+                              weekdays=["Monday", "Tuesday", "Sunday"], capture=["image"]),
+                         text("Which waypoints should it visit?"))
+        self.assertTrue(reply.endswith("Should it run on Monday, Tuesday and Sunday, or every day?"), reply)
+        self.assertEqual(self.state["draft"]["weekdays"], [])
 
     def test_a_message_naming_no_days_keeps_the_days(self) -> None:
         self.say("make a schedule called college demo free at midnight every day, photos",

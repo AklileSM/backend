@@ -17,7 +17,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone as dt_timezone
+from datetime import date, datetime, timezone as dt_timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -42,6 +42,7 @@ from app.models import (
     Project, ProjectMember, Room, RobotCapturePoint, RobotCommand, RobotMission, RobotMissionSchedule, RobotPresence,
     User,
 )
+from app.services import assistant_files
 from app.services.robot_capabilities import SUPPORTED_OUTPUTS, capture_capabilities
 from app.schemas import (
     RobotCommandCreateRequest,
@@ -392,6 +393,8 @@ ADMIN_PAGES = {"admin"}
 PAGE_NAMES = {
     "project home": "home", "home": "home", "dashboard": "home", "overview": "home",
     "files": "files", "file": "files", "file browser": "files", "project files": "files",
+    "file explorer": "files", "files explorer": "files", "date explorer": "files", "dates explorer": "files",
+    "date browser": "files", "dates": "files",
     "robot missions": "robots", "robot manager": "robots", "robot": "robots", "robots": "robots",
     "missions": "robots",
     "compare": "compare", "comparison": "compare",
@@ -400,7 +403,7 @@ PAGE_NAMES = {
     "admin": "admin", "admin panel": "admin", "administration": "admin",
 }
 _NEEDS_PAGE_WORD = {"home", "dashboard", "overview", "robot", "robots", "missions", "rooms", "explorer", "file",
-                    "account"}
+                    "account", "dates"}
 _PAGE_RE = re.compile(
     r"\b(?:open|show(?: me)?|go to|take me to|bring me to|bring up|switch to|navigate to|head to|jump to)\s+"
     r"(?:the\s+|my\s+|our\s+)?(?P<name>"
@@ -714,6 +717,9 @@ class _Context:
     agent_model: Any = None
     # The app page the person is looking at (a PAGE_LABELS id, or "other"); None when not sent.
     page: str | None = None
+    # What that page shows: the room (Room explorer) or day (Files page) on screen, when sent.
+    view_room: str | None = None
+    view_date: str | None = None
 
     @property
     def list_limit(self) -> int:
@@ -1774,6 +1780,157 @@ def _open_page(ctx: _Context, page: str, state: dict[str, Any] | None) -> Assist
     return AssistantResult(reply=reply, state=state, action=action)
 
 
+# Opening the Files page on one day ("go to 7th of October 2026", "open the date explorer on
+# October 7th"). Like pages, it only changes what the user sees.
+_DAY_PLACE_RE = re.compile(r"\b(files?|dates?|days?|calendar|explorer|captures?|uploads?)\b", re.I)
+_SCHEDULE_TALK_RE = re.compile(r"\b(schedules?|every|each|daily|weekly|nightly|recurring|remind|at \d)", re.I)
+
+
+# The only words a request to see a day may have besides the day ("go to the October 7 dates"):
+# anything else ("go to the kitchen today") makes it something other than looking at a day.
+_DAY_ONLY_WORDS = set("""ok okay so now please just can could would you will let's lets i want to see look at
+open show me go take bring navigate head jump switch pull up display view the a an on for of from in
+dates date day days files file page explorer browser calendar captures capture uploads what was were
+captured taken there that""".split())
+_THEN_RE = re.compile(r"\s*(?:,\s*)?\b(?:and(?: then)?|then)\b\s*", re.I)
+
+
+def _date_request(ctx: _Context, text: str, said: str,
+                  state: dict[str, Any] | None) -> tuple[date, str] | None:
+    """The day a message asks to see on the Files page and what else the message asks for, or None.
+    `said` is the message as typed: the clean-up turns "October 7:26" into "October 726"."""
+    if state and (state.get("awaiting") not in (None, "agent") or any(
+            (state.get("draft") or {}).get(key) for key in ("name", "waypoints", "time", "weekdays", "capture"))):
+        return None  # an answer to a question, or a schedule being drafted: not a page to open
+    if _QUESTION_RE.search(text) and not _POLITE_ASK_RE.match(text):
+        return None  # "are there files on October 7?" is a question for the model, with the facts
+    found = assistant_files.date_span(said, _today(ctx))
+    if found is None:
+        return None
+    day, start, end, relative = found
+    before, after = said[:start], said[end:]
+    then = _THEN_RE.search(after)
+    head = before + " " + (after[:then.start()] if then else after)
+    rest = after[then.end():].strip(" .!?,") if then else ""
+    if _SCHEDULE_TALK_RE.search(head) or _ROBOT_DO_RE.search(head):
+        return None
+    if not (_VIEW_VERB_RE.search(head) or _MOVE_VERB_RE.search(head) or _DAY_PLACE_RE.search(head)):
+        return None
+    if relative and not _DAY_PLACE_RE.search(head):
+        return None  # "show me today" could be anything; "today's captures" is a day
+    if set(re.findall(r"[a-z']+", head.lower().replace("’", "'"))) - _DAY_ONLY_WORDS:
+        return None
+    return day, rest
+
+
+def _open_date(ctx: _Context, day: date, state: dict[str, Any] | None) -> AssistantResult:
+    """The Files page on that day, if it has captures; otherwise the closest days that do."""
+    def done(reply: str, action: dict[str, Any] | None = None) -> AssistantResult:
+        if state and (state.get("reask") or state.get("question")):
+            reply = f"{reply} {state.get('reask') or state['question']}"
+        return AssistantResult(reply=reply, state=state, action=action)
+
+    said = assistant_files.say_date(day)
+    if not assistant_files.can_see(ctx.db, ctx.project, ctx.user):
+        return done("You don't have access to this project's files.")
+    if day > _today(ctx):
+        return done(f"{said} hasn't come yet, so there are no captures for it.")
+    counts = assistant_files.day_counts(ctx.db, ctx.project, day)
+    if counts:
+        return done(f"Opened the Files page on {said}: {assistant_files.say_counts(counts)}.",
+                    {"type": "open_page", "page": "files", "date": day.isoformat()})
+    before, after = assistant_files.nearest_days(ctx.db, ctx.project, day)
+    near = [assistant_files.say_date(d) for d in (before, after) if d]
+    if not near:
+        return done(f"There are no captures on {said}. This project has no captures yet.")
+    closest = f"The closest day with captures is {near[0]}" if len(near) == 1 else \
+        f"The closest days with captures are {near[0]} and {near[1]}"
+    return done(f'There are no captures on {said}. {closest}. Say "open {near[0]}" to see it.')
+
+
+# Opening one file in its viewer ("open the first image"): of the room or day on screen, or one the
+# message names. Like pages, it only changes what the user sees.
+_FILE_ORDINALS = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4,
+             "fifth": 5, "5th": 5, "sixth": 6, "6th": 6, "seventh": 7, "7th": 7, "eighth": 8, "8th": 8,
+             "ninth": 9, "9th": 9, "tenth": 10, "10th": 10, "last": -1, "latest": 0, "newest": 0,
+             "most recent": 0}
+_FILE_ASK_RE = re.compile(
+    r"\b(?:open|show(?: me)?|view|display|pull up|bring up|play)\s+(?:up\s+)?(?:the\s+|that\s+)?"
+    r"(?P<which>" + "|".join(re.escape(word) for word in sorted(_FILE_ORDINALS, key=len, reverse=True)) + r")\s+"
+    r"(?:one\s+)?(?P<kind>images?|photos?|pictures?|pics?|panoramas?|360s?|point ?clouds?|scans?|videos?|pdfs?|"
+    r"files?)\b(?!\s+(?:page|explorer|browser))", re.I)
+
+
+@dataclass
+class _FileRequest:
+    which: int  # 1 for the first, -1 for the last, 0 for the newest
+    kind: str | None  # a FileAsset media type; None for any file
+    room: Room | None
+    day: date | None
+
+
+def _file_request(ctx: _Context, text: str, said: str, state: dict[str, Any] | None) -> _FileRequest | str | None:
+    """The file a message asks to open, a question back when it's unclear where, or None."""
+    match = _FILE_ASK_RE.search(text)
+    if match is None or _QUESTION_RE.search(text) and not _POLITE_ASK_RE.match(text):
+        return None
+    if state and (state.get("awaiting") not in (None, "agent") or any(
+            (state.get("draft") or {}).get(key) for key in ("name", "waypoints", "time", "weekdays", "capture"))):
+        return None
+    if _SCHEDULE_TALK_RE.search(text) or _ROBOT_DO_RE.search(text):
+        return None
+    noun = re.sub(r"\s+", " ", match.group("kind").lower())
+    kind = assistant_files.KIND_WORDS.get(noun if noun in assistant_files.KIND_WORDS else noun.rstrip("s"), "image")
+    slugs = rooms_named(ctx, text)
+    if len(slugs) > 1:
+        return f"Which room: {_join([ctx.room_label(slug) for slug in slugs], 'or')}?"
+    slug = slugs[0] if slugs else None
+    day = assistant_files.named_date(said, _today(ctx))
+    # What's on screen counts only when the message names neither: "the first image from 7 October"
+    # on Room 2's page means that day, not Room 2 on that day.
+    if slug is None and day is None:
+        if ctx.page == "room_explorer":
+            slug = ctx.view_room
+        elif ctx.page == "files" and ctx.view_date:
+            try:
+                day = date.fromisoformat(ctx.view_date)
+            except ValueError:
+                day = None
+    room = ctx.db.scalar(select(Room).where(Room.project_id == ctx.project.id, Room.slug == slug)) if slug else None
+    if room is None and day is None:
+        return ('Which room or day? Open one first, or say "open the first image in room 5" or '
+                '"open the first image from 7 October".')
+    return _FileRequest(which=_FILE_ORDINALS[match.group("which").lower()], kind=kind, room=room, day=day)
+
+
+def _open_file(ctx: _Context, request: _FileRequest, state: dict[str, Any] | None) -> AssistantResult:
+    def done(reply: str, action: dict[str, Any] | None = None) -> AssistantResult:
+        if state and (state.get("reask") or state.get("question")):
+            reply = f"{reply} {state.get('reask') or state['question']}"
+        return AssistantResult(reply=reply, state=state, action=action)
+
+    if not assistant_files.can_see(ctx.db, ctx.project, ctx.user):
+        return done("You don't have access to this project's files.")
+    files = assistant_files.files_shown(ctx.db, ctx.project, request.room, request.day, request.kind)
+    where = " on ".join(part for part in (request.room.name if request.room else None,
+                                          assistant_files.say_date(request.day) if request.day else None) if part)
+    one, many = assistant_files.MEDIA_LABELS.get(request.kind or "", ("file", "files"))
+    if not files:
+        return done(f"{where} has no {many}.")
+    if request.which == 0:
+        chosen = max(files, key=lambda f: (f.capture_date, f.display_name))
+    elif request.which == -1:
+        chosen = files[-1]
+    elif request.which > len(files):
+        return done(f"{where} has only {len(files)} {one if len(files) == 1 else many}.")
+    else:
+        chosen = files[request.which - 1]
+    room = chosen.room
+    return done(f"Opened {chosen.display_name} ({room.name}, {assistant_files.say_date(chosen.capture_date)}).",
+                {"type": "open_file", "file_id": chosen.id, "room": room.slug,
+                 "date": chosen.capture_date.isoformat()})
+
+
 def _page_or_waypoint(request: _PageRequest, state: dict[str, Any] | None) -> AssistantResult:
     """A name that is both a page and a waypoint: ask, so the robot never moves on a guess."""
     label = PAGE_LABELS[request.page]
@@ -1948,6 +2105,19 @@ _NAMED_TAB_RE = re.compile(r"\b(routes?|schedules?|progress|live ?maps?|history)
 _WHATS_UP_RE = re.compile(r"\bwhat('?s| is) (going on|happening|up)\b|\bhow('?s| is) it going\b", re.I)
 
 
+def _offer_phrase(ctx: _Context, action: dict[str, Any]) -> str | None:
+    """What to say to get a view that couldn't be shown along with another one."""
+    if action.get("type") == "open_tab" and action.get("tab") in TAB_LABELS:
+        return f"open the {TAB_LABELS[action['tab']]} tab"
+    if action.get("type") == "open_page":
+        if action.get("date"):
+            return f"open {assistant_files.say_date(date.fromisoformat(action['date']))}"
+        if action.get("room"):
+            return f"open {ctx.room_label(action['room'])}"
+        return f"open the {PAGE_LABELS[action['page']]}" if action.get("page") in PAGE_LABELS else None
+    return None
+
+
 def _open_tabs(ctx: _Context, state: dict[str, Any] | None, tabs: list[str], rest: str,
                call: dict[str, Any]) -> AssistantResult:
     if not rest and len(tabs) > 1 and (not state or state.get("soft")):
@@ -1963,9 +2133,11 @@ def _open_tabs(ctx: _Context, state: dict[str, Any] | None, tabs: list[str], res
     # "open schedules and create a schedule named demo1": the rest is its own request.
     if rest:
         inner = _handle_message(**{**call, "message": rest, "state": state})
-        if inner.action is not None and inner.action.get("type") in ("open_tab", "open_page"):
-            # The tab they named wins over one the rest seemed to ask for.
-            return AssistantResult(reply=opened, state=inner.state, action=action)
+        if inner.action is not None and inner.action.get("type") in ("open_tab", "open_page", "open_file"):
+            # The tab they named wins over another view the rest asked for, which is offered instead.
+            phrase = _offer_phrase(ctx, inner.action)
+            offer = f' Say "{phrase}" when you want it.' if phrase and inner.action.get("tab") != tab else ""
+            return AssistantResult(reply=f"{opened}{offer}", state=inner.state, action=action)
         if inner.action is not None:
             # One action per reply: what the rest did wins ("yes delete it and go to the history
             # page" deletes), and the tab is offered rather than claimed.
@@ -2629,6 +2801,8 @@ def handle_message(
     agent_model: Any = None,
     agent_mode: str | None = None,
     page: str | None = None,
+    view_room: str | None = None,
+    view_date: str | None = None,
 ) -> AssistantResult:
     """`agent_model` stands in for the agent's model in tests; passing one without `agent_mode`
     means "schedules". `agent_mode` overrides the ASSISTANT_AGENT setting. `page` is the app page
@@ -2637,7 +2811,7 @@ def handle_message(
         db=db, user=user, project_slug=project_slug, robot_id=robot_id, message=message, state=state,
         timezone=timezone, robot_connected=robot_connected, voice=voice, event=event, history=history,
         parser=parser, chatter=chatter, mission_id=mission_id, agent_model=agent_model, agent_mode=agent_mode,
-        page=page,
+        page=page, view_room=view_room, view_date=view_date,
     )
     result.draft = draft_of(result.state)
     return result
@@ -2703,11 +2877,14 @@ def _handle_message(
     agent_model: Any = None,
     agent_mode: str | None = None,
     page: str | None = None,
+    view_room: str | None = None,
+    view_date: str | None = None,
 ) -> AssistantResult:
     call = dict(db=db, user=user, project_slug=project_slug, robot_id=robot_id, message=message, state=state,
                 timezone=timezone, robot_connected=robot_connected, voice=voice, event=event, history=history,
                 parser=parser, chatter=chatter, mission_id=mission_id, connect_ok=connect_ok,
-                agent_model=agent_model, agent_mode=agent_mode, page=page)
+                agent_model=agent_model, agent_mode=agent_mode, page=page, view_room=view_room,
+                view_date=view_date)
     project = db.scalar(select(Project).where(Project.slug == project_slug))
     if project is None:
         return _done("Pick a project first.")
@@ -2740,6 +2917,8 @@ def _handle_message(
         connect_ok=connect_ok,
         captures=capture_capabilities(presence),
         page=page,
+        view_room=view_room,
+        view_date=view_date,
     )
     ctx.agent_mode =agent_mode or ("schedules" if agent_model is not None else assistant_agent.mode())
     ctx.agent_model = agent_model or (assistant_agent.chat_with_tools if ctx.agent_mode != "off" else None)
@@ -2777,6 +2956,12 @@ def _handle_message(
         # both a page and a waypoint is asked about, never guessed. Stops and cancels go on as before.
         stopping = _STOP_RE.search(text) and not _QUESTION_RE.search(text)
         holding = stopping or _CANCEL_RE.search(text)
+        # A file before a room or a day: "open the first image in room 5" is that image.
+        file_request = None if holding else _file_request(ctx, text, message, state)
+        if isinstance(file_request, str):
+            return AssistantResult(reply=file_request, state=state)
+        if file_request is not None:
+            return _open_file(ctx, file_request, state)
         # A room before a page: "open the files page for room 2" is that room, not the Files page.
         room_request = None if holding else _room_request(ctx, text, state)
         if room_request is not None:
@@ -2799,6 +2984,22 @@ def _handle_message(
             tabs, rest = _tab_requests(ctx, text)
             if tabs:
                 return _open_tabs(ctx, state, tabs, rest, call)
+        # A day before a page: "open the date explorer on October 7th" is that day of the Files page.
+        day_request = None if holding else _date_request(ctx, text, message, state)
+        if day_request is not None:
+            day, rest = day_request
+            if not rest:
+                return _open_date(ctx, day, state)
+            # "go to October 7 and pause the night patrol": the rest is its own request.
+            opened = _open_date(ctx, day, None)
+            inner = _handle_message(**{**call, "message": rest})
+            if inner.action is not None and opened.action is not None:
+                # One action per reply: what the rest did wins, and the day is offered instead.
+                said_day = assistant_files.say_date(day)
+                return AssistantResult(reply=f'{inner.reply} Say "open {said_day}" when you want it.'.strip(),
+                                       state=inner.state, action=inner.action)
+            return AssistantResult(reply=f"{opened.reply} {inner.reply}".strip(), state=inner.state,
+                                   action=inner.action or opened.action)
         page_request = None if holding else _page_request(ctx, text)
         if page_request is not None:
             if page_request.clash is not None:
