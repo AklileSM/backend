@@ -28,6 +28,8 @@ from app.database import get_db
 from app.models import FileAsset, Room, User
 from app.schemas import UploadResponse
 from app.services.ai import generate_and_cache_ai_description
+from app.services.captures import CaptureLink, apply_capture_link
+from app.services.media_thumbnails import generate_media_thumbnail
 from app.services.pointcloud import submit_conversion
 from app.services.storage import storage_service
 
@@ -88,14 +90,17 @@ async def _store_upload(
     db: Session,
     extra_metadata: dict | None = None,
     activity_source: str | None = None,
+    capture_link: CaptureLink | None = None,
 ) -> UploadResponse:
     """Stream a file to MinIO and record the FileAsset.
 
     Shared by the human ``/single`` route and the robot ``/robot`` route.
     ``extra_metadata`` is merged into ``file_assets.metadata_json`` (used by the
     robot path to attach pose / mission provenance) and ``activity_source`` tags
-    the activity-feed entry (e.g. "robot"). Callers must validate ``media_type``
-    and resolve + permission-check ``room`` before calling.
+    the activity-feed entry (e.g. "robot"). ``capture_link`` (robot uploads)
+    attaches the payload details, the capture record and any measurements sent
+    with the file. Callers must validate ``media_type`` and resolve +
+    permission-check ``room`` before calling.
     """
     if media_type == "pdf":
         fn = (file.filename or "").lower()
@@ -137,7 +142,12 @@ async def _store_upload(
             db=db,
             extra_metadata=extra_metadata,
             activity_source=activity_source,
+            capture_link=capture_link,
         )
+
+    # Site photos get the AI description. A picture from another payload (a thermal image is
+    # stored as an "image" too) is not a site photo: describing it as one would mislead.
+    site_photo = media_type == "image" and _from_camera(capture_link)
 
     # --- All other types: stream to a temp file to avoid loading large files into RAM ---
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=extension)
@@ -167,15 +177,23 @@ async def _store_upload(
 
         thumbnail_bucket_name = None
         thumbnail_object_name = None
-        if media_type == "image" and content_type.startswith("image/"):
-            thumbnail_bucket_name = settings.minio_bucket_thumbnails
-            thumbnail_object_name = (
-                f"{room.id}/{capture_date.isoformat()}/thumb-{uuid.uuid4().hex}.jpg"
-            )
+        thumbnail: bytes | None = None
+        if media_type in ("image", "image360") and content_type.startswith("image/"):
             with open(tmp_path, "rb") as f:
                 raw = f.read()
             thumbnail = await asyncio.get_event_loop().run_in_executor(
                 None, storage_service.generate_thumbnail, raw
+            )
+        elif media_type in ("video", "video360", "audio"):
+            # First video frame / audio waveform. Needs ffmpeg; without it the
+            # explorer shows the shape's icon, as it always has for videos.
+            thumbnail = await asyncio.get_event_loop().run_in_executor(
+                None, generate_media_thumbnail, tmp_path, media_type
+            )
+        if thumbnail:
+            thumbnail_bucket_name = settings.minio_bucket_thumbnails
+            thumbnail_object_name = (
+                f"{room.id}/{capture_date.isoformat()}/thumb-{uuid.uuid4().hex}.jpg"
             )
             storage_service.upload_bytes(
                 bucket_name=thumbnail_bucket_name,
@@ -205,26 +223,21 @@ async def _store_upload(
             file_size=file_size,
             sha256_hash=sha256_hash,
             metadata_json=metadata_json,
-            ai_description_status="generating" if media_type == "image" else None,
+            ai_description_status="generating" if site_photo else None,
         )
         db.add(asset)
+        apply_capture_link(db, asset, capture_link)
         db.commit()
         db.refresh(asset)
 
-        if media_type == "image":
+        if site_photo:
             background_tasks.add_task(generate_and_cache_ai_description, asset.id)
 
         _log_upload_activity(
             db, room=room, asset=asset, current_user=current_user, source=activity_source
         )
 
-        return UploadResponse(
-            id=asset.id,
-            room=room.slug,
-            media_type=asset.media_type,
-            file_name=asset.display_name,
-            capture_date=asset.capture_date,
-        )
+        return _upload_response(asset, room)
     except HTTPException:
         raise
     except Exception:
@@ -249,6 +262,7 @@ async def _upload_pointcloud(
     db: Session,
     extra_metadata: dict | None = None,
     activity_source: str | None = None,
+    capture_link: CaptureLink | None = None,
 ) -> UploadResponse:
     """Stream a LAZ/point-cloud file to a temp file, upload to MinIO, then
     submit conversion to the process pool."""
@@ -306,6 +320,7 @@ async def _upload_pointcloud(
         metadata_json=metadata_json,
     )
     db.add(asset)
+    apply_capture_link(db, asset, capture_link)
     db.commit()
     db.refresh(asset)
 
@@ -317,10 +332,26 @@ async def _upload_pointcloud(
         db, room=room, asset=asset, current_user=current_user, source=activity_source
     )
 
+    return _upload_response(asset, room)
+
+
+def _from_camera(capture_link: CaptureLink | None) -> bool:
+    """True for human uploads and for robot photos from the 360 camera (or with no payload
+    details, as older agents send them)."""
+    if capture_link is None or not capture_link.payload:
+        return True
+    return capture_link.payload.get("id") in (None, "camera") or capture_link.payload.get("kind") == "camera_360"
+
+
+def _upload_response(asset: FileAsset, room: Room) -> UploadResponse:
+    payload = asset.payload_json if isinstance(asset.payload_json, dict) else {}
     return UploadResponse(
         id=asset.id,
         room=room.slug,
         media_type=asset.media_type,
         file_name=asset.display_name,
         capture_date=asset.capture_date,
+        capture_id=asset.capture_id,
+        requested_media_type=payload.get("requested_media_type"),
+        notes=list(payload.get("capture_link_notes") or []),
     )

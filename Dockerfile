@@ -2,9 +2,11 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Runtime libraries needed by PotreeConverter (OpenMP, C++ STL, Intel TBB, LASzip)
+# Runtime libraries needed by PotreeConverter (OpenMP, C++ STL, Intel TBB, LASzip),
+# plus ffmpeg for video first-frame and audio waveform thumbnails. ffmpeg is optional:
+# without it those uploads just show an icon (app/services/media_thumbnails.py).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget unzip libgomp1 libstdc++6 libtbb12 liblaszip-dev \
+    wget unzip libgomp1 libstdc++6 libtbb12 liblaszip-dev ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Install PotreeConverter 2.1.2 — pre-built Linux binary.

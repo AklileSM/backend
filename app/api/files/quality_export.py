@@ -399,9 +399,12 @@ def _iter_export_rows(
             )
 
 
-def _iter_csv(rows: Iterable[dict[str, Any]]) -> Iterator[str]:
+def _iter_csv(
+    rows: Iterable[dict[str, Any]],
+    columns: tuple[str, ...] = CSV_COLUMNS,
+) -> Iterator[str]:
     buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=CSV_COLUMNS, extrasaction="ignore", lineterminator="\n")
+    writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
     # UTF-8 BOM keeps Excel from misreading non-ASCII room and waypoint names.
     yield "\ufeff" + buffer.getvalue()
@@ -409,7 +412,7 @@ def _iter_csv(rows: Iterable[dict[str, Any]]) -> Iterator[str]:
     buffer.truncate(0)
 
     for row in rows:
-        writer.writerow({column: _safe_csv_value(row.get(column)) for column in CSV_COLUMNS})
+        writer.writerow({column: _safe_csv_value(row.get(column)) for column in columns})
         if buffer.tell() >= _STREAM_CHUNK_CHARS:
             yield buffer.getvalue()
             buffer.seek(0)

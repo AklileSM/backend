@@ -17,6 +17,8 @@ from sqlalchemy.orm import Session
 
 from app.models import FileAsset, ProjectMember, Room, User
 from app.schemas import MediaFileResponse, MyUploadItemResponse, RoomMediaGroup
+from app.services.shapes import CORE_GROUPS, group_for
+from app.services.walkthrough import clean_walkthrough
 
 
 # Potree's three octree output files. The pointcloud proxy in `serve.py`
@@ -123,13 +125,22 @@ def _can_delete_file(user: User, asset: FileAsset, db: Session) -> bool:
 
 
 def _media_key(media_type: str) -> str:
-    if media_type == "pointcloud":
-        return "pointclouds"
-    if media_type == "video":
-        return "videos"
-    if media_type == "pdf":
-        return "pdfs"
-    return "images"
+    """The explorer group (tab) a stored media type belongs to, from the shape registry.
+
+    The four original types map to their old keys as before. Unknown types used to fall
+    through to "images"; they now go to "other" (Download only).
+    """
+    return group_for(media_type)
+
+
+def _add_to_group(group: RoomMediaGroup, asset: FileAsset) -> None:
+    """Put a serialised asset under its group: one of the four named lists, or `extra`."""
+    key = _media_key(asset.media_type)
+    item = _serialize_asset(asset)
+    if key in CORE_GROUPS:
+        getattr(group, key).append(item)
+    else:
+        group.extra.setdefault(key, []).append(item)
 
 
 def _content_type_for_asset(asset: FileAsset) -> str:
@@ -173,7 +184,24 @@ def _serialize_asset(asset: FileAsset) -> MediaFileResponse:
         uploaded_by_user_id=uploaded_by_str,
         conversion_status=conversion_status,
         conversion_error=conversion_error,
+        capture_id=asset.capture_id,
+        payload=_payload_summary(asset),
+        file_size=asset.file_size,
+        content_type=asset.content_type,
     )
+
+
+def _payload_summary(asset: FileAsset) -> dict | None:
+    """The small, display-worthy part of payload_json for explorer cards."""
+    payload = asset.payload_json if isinstance(asset.payload_json, dict) else None
+    if not payload:
+        return None
+    keys = ("id", "kind", "name", "model", "serial", "requested_media_type", "mount", "settings")
+    summary = {k: payload[k] for k in keys if payload.get(k) is not None}
+    walkthrough = clean_walkthrough(payload.get("walkthrough"))  # stop markers of a route video
+    if walkthrough:
+        summary["walkthrough"] = walkthrough
+    return summary or None
 
 
 def _serialize_my_upload(asset: FileAsset, room: Room) -> MyUploadItemResponse:

@@ -15,6 +15,11 @@ class MediaFileResponse(BaseModel):
     uploaded_by_user_id: str | None = None
     conversion_status: str | None = None
     conversion_error: str | None = None
+    # Flexible payload data. Optional so older clients and fixtures are unaffected.
+    capture_id: str | None = None
+    payload: dict | None = None  # {id, kind, model, ...}: which payload produced the file
+    file_size: int | None = None
+    content_type: str | None = None
 
 
 class FileAssetDetailsResponse(BaseModel):
@@ -35,6 +40,11 @@ class FileAssetDetailsResponse(BaseModel):
     created_at: datetime
     metadata: dict[str, Any] = Field(default_factory=dict)
     can_delete: bool = False
+    # Flexible payload data: which payload produced the file, and the robot stop
+    # (capture record) it belongs to: {id, waypoint_name, waypoint_key,
+    # captured_at, mission_id, step_index, measurement_count}.
+    payload: dict | None = None
+    capture: dict | None = None
 
 
 class QualityExportEstimateResponse(BaseModel):
@@ -69,6 +79,12 @@ class RoomMediaGroup(BaseModel):
     videos: list[MediaFileResponse] = Field(default_factory=list)
     pointclouds: list[MediaFileResponse] = Field(default_factory=list)
     pdfs: list[MediaFileResponse] = Field(default_factory=list)
+    # Groups beyond the original four, keyed by group ("audio", "measurements",
+    # "other" = Download only, ...). Only non-empty groups appear. See
+    # app/services/shapes.py and GET /api/shapes.
+    extra: dict[str, list[MediaFileResponse]] = Field(default_factory=dict)
+    # Measurement rows taken at robot stops in this room (and date).
+    measurement_count: int = 0
 
 
 class ExplorerByDateResponse(BaseModel):
@@ -87,6 +103,7 @@ class DateMediaCounts(BaseModel):
     videos: int
     pointclouds: int
     pdfs: int
+    extra: dict[str, int] = Field(default_factory=dict)
 
 
 class ExplorerDatesSummaryResponse(BaseModel):
@@ -258,6 +275,12 @@ class RobotHeartbeatRequest(BaseModel):
     reported_at_utc: datetime | None = None
     # Left out until the robot's first payload check has finished; the last report is kept.
     payloads: list[RobotPayloadStatus] | None = Field(default=None, max_length=16)
+    # Flexible payload data: every installed driver's manifest with connected/detail
+    # (robot/payload_drivers/). Checked leniently by app/services/payload_catalog.py, so a
+    # broken manifest never costs the robot its heartbeat. Same keep-the-last-report rule.
+    payload_drivers: list[Any] | None = Field(default=None, max_length=32)
+    # The agent can find, try and save payload devices for the "Add payload" form.
+    payload_setup: bool | None = None
 
 
 class RobotCaptureCapability(BaseModel):
@@ -268,6 +291,63 @@ class RobotCaptureCapability(BaseModel):
     reported: bool
     payload_name: str | None = None
     reason: str | None = None
+    # Flexible payload data (Phase 2): which payload produces the output, and its shape.
+    payload_id: str | None = None
+    payload_kind: str | None = None
+    shape: str | None = None
+    has_viewer: bool = True
+    download_only_note: str | None = None
+
+
+class RobotPayloadSetting(BaseModel):
+    key: str
+    label: str
+    type: str
+    help: str | None = None
+    unit: str | None = None
+    question: str | None = None
+    options: list[dict[str, str]] | None = None
+    min: float | None = None
+    max: float | None = None
+    step: float | None = None
+    max_length: int | None = None
+    outputs: list[str] = Field(default_factory=list)
+    default: Any = None
+    has_default: bool = False
+
+
+class RobotPayloadOutput(BaseModel):
+    id: str
+    shape: str
+    label: str
+    has_viewer: bool
+    declared_shape: str | None = None
+
+
+class RobotPayloadEntry(BaseModel):
+    """One payload in a robot's catalogue (app/services/payload_catalog.py)."""
+
+    id: str
+    kind: str
+    name: str
+    connected: bool
+    detail: str | None = None
+    reported: bool
+    status: str  # available | download_only | unavailable
+    available: bool
+    reason: str | None = None
+    download_only_note: str | None = None
+    outputs: list[RobotPayloadOutput]
+    settings: list[RobotPayloadSetting]
+    required_settings: list[str] = Field(default_factory=list)
+    # Where the payload points relative to the 360 camera (yaw_deg, pitch_deg, hfov_deg, vfov_deg).
+    mount: dict[str, float] | None = None
+    # When SiteScope first saw this payload on the robot; is_new for a week after (not for what
+    # the robot had at its first report).
+    first_seen_at: str | None = None
+    is_new: bool = False
+    # Added with the "Add payload" form (not in the robot's own settings file).
+    added_from_website: bool = False
 
 
 class RobotPresenceResponse(BaseModel):
@@ -375,6 +455,8 @@ class RobotSummaryResponse(BaseModel):
     connection: str | None = None
     last_seen_at: datetime | None = None
     capture_capabilities: list[RobotCaptureCapability] = Field(default_factory=list)
+    # The payload catalogue the order forms are built from (Phase 2).
+    payloads: list[RobotPayloadEntry] = Field(default_factory=list)
 
 
 class RobotCapturePointCreateRequest(BaseModel):
@@ -529,6 +611,8 @@ class RobotMissionStepResponse(BaseModel):
     navigation_goal_id: str | None = None
     navigation_result: str | None = None
     uploaded_file_id: str | None = None
+    # The stop's capture record (flexible payload data): every file and number taken there.
+    capture_id: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
 
@@ -601,6 +685,37 @@ class RobotCommandStatusUpdateRequest(BaseModel):
     detail: str | None = None
     progress_events: list[dict[str, Any]] | None = None
     completed_at_utc: datetime | None = None
+    # What a payload_* command found or did (see api/payload_setup.py); ignored for other kinds.
+    result: dict[str, Any] | None = None
+
+
+class PayloadSetupAccess(BaseModel):
+    """Can this person use the "Add payload" form for this robot right now?"""
+
+    allowed: bool
+    ready: bool
+    reason: str | None = None
+
+
+class PayloadSetupRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=36)
+    action: str = Field(pattern=r"^(scan|listen|test|save|remove)$")
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class PayloadSetupResponse(BaseModel):
+    id: str
+    action: str
+    status: str
+    detail: str | None = None
+    result: dict[str, Any] | None = None
+
+
+class PayloadSchedulesResponse(BaseModel):
+    """Schedules that order one payload. Names only for projects the person can see."""
+
+    names: list[str]
+    hidden: int = 0
 
 
 class RobotCommandResponse(BaseModel):
@@ -690,6 +805,13 @@ class UploadResponse(BaseModel):
     media_type: str
     file_name: str
     capture_date: date
+    # Robot uploads (flexible payload data). media_type above is how the file was
+    # stored; requested_media_type is set when that differs from what was sent
+    # (an unknown type is stored as "other"). notes explain a dropped capture link
+    # or skipped measurements; the file itself is always kept.
+    capture_id: str | None = None
+    requested_media_type: str | None = None
+    notes: list[str] = Field(default_factory=list)
 
 
 class BulkFileIdsRequest(BaseModel):
@@ -881,3 +1003,142 @@ class PasswordResetRequestSchema(BaseModel):
 class PasswordResetConfirmSchema(BaseModel):
     token: str
     new_password: str = Field(min_length=8, max_length=128)
+
+
+# ---------------------------------------------------------------------------
+# Flexible payload data: capture records and measurements (PAYLOAD_DATA_PLAN.md)
+# ---------------------------------------------------------------------------
+
+
+class CaptureCreateRequest(BaseModel):
+    """Sent by the robot when it arrives at a stop (POST /api/robot/captures)."""
+
+    project_slug: str = Field(min_length=1, max_length=100)
+    room_slug: str | None = Field(default=None, max_length=100)
+    waypoint_name: str | None = Field(default=None, max_length=500)
+    capture_point_id: str | None = Field(default=None, max_length=36)
+    mission_id: str | None = Field(default=None, max_length=36)
+    step_index: int | None = None
+    captured_at: str | float | None = None
+    pose: dict | None = None
+    map_version: str | None = Field(default=None, max_length=200)
+    payloads: list[dict] | None = None
+    metadata: dict | None = None
+
+
+class MeasurementBatchRequest(BaseModel):
+    # Each item: {name, value, unit?, payload?, captured_at?, x?, y?, file_id?, metadata?}.
+    # Validation is lenient on purpose: bad rows are skipped and reported, not fatal.
+    measurements: list[dict] = Field(default_factory=list)
+    file_id: str | None = Field(default=None, max_length=36)
+    payload: dict | None = None
+
+
+class MeasurementResponse(BaseModel):
+    id: str
+    capture_id: str | None = None
+    waypoint_key: str | None = None
+    waypoint_name: str | None = None
+    name: str
+    value: float
+    unit: str | None = None
+    payload_id: str | None = None
+    payload_kind: str | None = None
+    captured_at: datetime
+    image_x: float | None = None
+    image_y: float | None = None
+    file_id: str | None = None
+
+
+class MeasurementBatchResponse(BaseModel):
+    stored: int
+    skipped: list[str] = Field(default_factory=list)
+    measurements: list[MeasurementResponse] = Field(default_factory=list)
+
+
+class CaptureResponse(BaseModel):
+    id: str
+    project_id: str
+    project_slug: str | None = None
+    room_id: str | None = None
+    room_name: str | None = None
+    room_slug: str | None = None
+    waypoint_key: str | None = None
+    waypoint_name: str | None = None
+    capture_point_id: str | None = None
+    mission_id: str | None = None
+    step_index: int | None = None
+    robot_username: str | None = None
+    source: str
+    captured_at: datetime
+    capture_date: date
+    pose: dict | None = None
+    map_version: str | None = None
+    payloads: list[dict] = Field(default_factory=list)
+    files: list[MediaFileResponse] = Field(default_factory=list)
+    measurements: list[MeasurementResponse] = Field(default_factory=list)
+
+
+class MeasurementNameSummary(BaseModel):
+    name: str
+    unit: str | None = None
+    count: int
+    last_value: float | None = None
+    last_at: datetime | None = None
+
+
+class WaypointMeasurementsSummary(BaseModel):
+    waypoint_key: str
+    waypoint_name: str | None = None
+    room_name: str | None = None
+    last_at: datetime | None = None
+    names: list[MeasurementNameSummary] = Field(default_factory=list)
+
+
+class MeasurementThresholdResponse(BaseModel):
+    name: str
+    min_value: float | None = None
+    max_value: float | None = None
+
+
+class MeasurementPoint(BaseModel):
+    id: str
+    captured_at: datetime
+    value: float
+    unit: str | None = None
+    capture_id: str | None = None
+    file_id: str | None = None
+    payload_id: str | None = None
+    mission_id: str | None = None
+
+
+class MeasurementSeriesResponse(BaseModel):
+    waypoint_key: str
+    waypoint_name: str | None = None
+    name: str | None = None
+    names: list[MeasurementNameSummary] = Field(default_factory=list)
+    points: list[MeasurementPoint] = Field(default_factory=list)
+    threshold: MeasurementThresholdResponse | None = None
+    can_edit_threshold: bool = False
+
+
+class MeasurementThresholdRequest(BaseModel):
+    min_value: float | None = None
+    max_value: float | None = None
+
+
+class WaypointVisit(BaseModel):
+    """One visit (capture record) to a waypoint, for its history page."""
+
+    capture_id: str
+    waypoint_name: str | None = None
+    captured_at: datetime
+    capture_date: date
+    mission_id: str | None = None
+    step_index: int | None = None
+    room_name: str | None = None
+    robot_username: str | None = None
+    file_count: int = 0
+    measurement_count: int = 0
+    thumbnail: str | None = None
+    payload_names: list[str] = Field(default_factory=list)

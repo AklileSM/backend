@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from app.api import admin, ai, annotations, auth, feedback, files, media, projects, reports, robot_assistant, robot_missions, robot_pairings, rooms, upload
+from app.api import admin, ai, annotations, auth, captures, feedback, files, media, payload_setup, projects, reports, robot_assistant, robot_missions, robot_pairings, rooms, upload
 from app.api.upload import cleanup_stale_uploads
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine
@@ -13,6 +13,7 @@ from app.services.bootstrap import seed_defaults
 from app.services.db_migrations import (
     ensure_comparison_drafts_state_json,
     ensure_file_assets_ai_description,
+    ensure_file_assets_payload_columns,
     ensure_file_assets_sha256_hash,
     ensure_project_floorplan_url,
     ensure_project_robot_map_json,
@@ -24,6 +25,7 @@ from app.services.db_migrations import (
     ensure_robot_command_params,
     ensure_robot_mission_cancellation,
     ensure_robot_mission_scheduling,
+    ensure_robot_mission_steps_capture_id,
     ensure_rooms_fields,
     ensure_rooms_project_name_unique,
     ensure_rooms_slug_scoped_to_project,
@@ -80,6 +82,8 @@ async def lifespan(_: FastAPI):
     ensure_robot_command_params(engine)
     ensure_annotations_extensions(engine)
     ensure_project_activity_table(engine)
+    ensure_file_assets_payload_columns(engine)
+    ensure_robot_mission_steps_capture_id(engine)
     ensure_search_trigram_indexes(engine)
     with SessionLocal() as db:
         db.execute(text("SELECT 1"))
@@ -143,8 +147,10 @@ app.include_router(rooms.router, prefix="/api/rooms", tags=["Rooms"])
 app.include_router(files.router, prefix="/api/files", tags=["Files"])
 app.include_router(upload.router, prefix="/api/upload", tags=["Upload"])
 app.include_router(robot_missions.router, prefix="/api", tags=["Robot Missions"])
+app.include_router(payload_setup.router, prefix="/api", tags=["Add payload"])
 app.include_router(robot_pairings.router, prefix="/api", tags=["Robot Pairing"])
 app.include_router(robot_assistant.router, prefix="/api", tags=["Robot Assistant"])
+app.include_router(captures.router, prefix="/api", tags=["Captures and measurements"])
 app.include_router(ai.router, prefix="/api/ai", tags=["AI"])
 app.include_router(reports.router, prefix="/api/reports", tags=["Reports"])
 app.include_router(annotations.router, prefix="/api/annotations", tags=["Annotations"])

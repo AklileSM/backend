@@ -24,6 +24,9 @@ def cleanup_stale_uploads() -> None:
     Called once at server startup. Safe to call multiple times, errors on
     individual directories are logged and skipped.
     """
+    from .resumable import cleanup_stale_resumable_uploads
+
+    cleanup_stale_resumable_uploads()
     if not _POINTCLOUD_UPLOAD_DIR.exists():
         return
     now = time.time()

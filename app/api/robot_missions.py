@@ -11,12 +11,13 @@ from pydantic import ValidationError
 from fastapi.responses import StreamingResponse
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, joinedload, object_session, selectinload
 
 from app.api.deps import get_current_user, require_robot
 from app.core.security import decode_access_token
 from app.database import SessionLocal, get_db
 from app.models import (
+    Capture,
     Project,
     ProjectMember,
     RobotCapturePoint,
@@ -28,6 +29,7 @@ from app.models import (
     User,
 )
 from app.schemas import (
+    RobotPayloadEntry,
     RobotCommandCreateRequest,
     RobotCommandResponse,
     RobotCommandStatusUpdateRequest,
@@ -52,6 +54,21 @@ from app.schemas import (
     RobotMapPreviewResponse,
 )
 from app.services.activity import log_activity
+from app.services.payload_setup import (
+    BUSY_WITH_PAYLOAD,
+    check_result_size,
+    expire_unanswered,
+    is_payload_setup,
+    not_payload_setup,
+)
+from app.services.payload_catalog import (
+    OrderError,
+    legacy_outputs_for,
+    normalize_payload_order,
+    payload_catalog,
+)
+from app.services.payload_history import annotate as annotate_payload_history
+from app.services.payload_history import record_sightings
 from app.services.robot_capabilities import capture_capabilities, requested_outputs, unavailable_detail
 from app.services.robot_map_preview import get_map_preview, record_map_preview
 from app.services.robot_maps import current_map_version, is_retired, point_map_version, retired_detail
@@ -181,6 +198,7 @@ def _step_to_response(step: RobotMissionStep) -> RobotMissionStepResponse:
         navigation_goal_id=step.navigation_goal_id,
         navigation_result=step.navigation_result,
         uploaded_file_id=step.uploaded_file_id,
+        capture_id=step.capture_id,
         started_at=step.started_at,
         completed_at=step.completed_at,
     )
@@ -505,15 +523,79 @@ def _robot_to_summary(robot: User, presence: RobotPresence | None) -> RobotSumma
         connection=_presence_connection(presence) if presence else None,
         last_seen_at=presence.last_seen_at if presence else None,
         capture_capabilities=capture_capabilities(presence),
+        payloads=_catalog_out(presence),
     )
 
 
-def _require_capture_available(db: Session, robot_user_id: str, robot_meta: dict | None, capture_mode: str | None) -> None:
-    """Refuse a capture type the robot has no working payload for right now."""
+def _catalog_out(presence: RobotPresence | None) -> list[dict]:
+    entries = []
+    for entry in annotate_payload_history(payload_catalog(presence), presence, datetime.now(timezone.utc)):
+        settings = []
+        for setting in entry["settings"]:
+            settings.append({**setting, "has_default": "default" in setting, "default": setting.get("default")})
+        entries.append({**entry, "settings": settings})
+    return entries
+
+
+def _require_capture_available(
+    db: Session, robot_user_id: str, robot_meta: dict | None, capture_mode: str | None
+) -> dict:
+    """Refuse a capture the robot can't do right now; return the order's robot_meta, checked.
+
+    An order with ``robot_meta.payloads`` (built from the payload catalogue) is validated
+    against the robot's manifests: settings are type-checked, defaults filled in, and
+    ``capture_outputs`` is kept in step for agents without payload drivers.
+    """
     presence = db.scalar(select(RobotPresence).where(RobotPresence.robot_user_id == robot_user_id))
-    detail = unavailable_detail(presence, requested_outputs(robot_meta, capture_mode))
+    meta = dict(robot_meta or {})
+    if meta.get("payloads") is not None:
+        try:
+            order = normalize_payload_order(payload_catalog(presence), meta.get("payloads"))
+        except OrderError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        meta["payloads"] = order
+        legacy = legacy_outputs_for(order)
+        if legacy:
+            meta["capture_outputs"] = legacy
+        else:
+            meta.pop("capture_outputs", None)
+    detail = unavailable_detail(presence, requested_outputs(meta, capture_mode))
     if detail:
         raise HTTPException(status_code=422, detail=detail)
+    return meta
+
+
+@router.get("/robots/{robot_id}/payloads", response_model=list[RobotPayloadEntry])
+def get_robot_payloads(
+    robot_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[RobotPayloadEntry]:
+    """The robot's payload catalogue: installed drivers, connected or not, outputs and settings."""
+    robot = db.scalar(
+        select(User).where(User.is_robot == True, or_(User.id == robot_id, User.username == robot_id))  # noqa: E712
+    )
+    if robot is None:
+        raise HTTPException(status_code=404, detail="Robot not found")
+    presence = db.scalar(select(RobotPresence).where(RobotPresence.robot_user_id == robot.id))
+    return [RobotPayloadEntry(**entry) for entry in _catalog_out(presence)]
+
+
+def _known_capture_id(mission: RobotMission, capture_id: object) -> str | None:
+    """A robot-reported capture id, only if that capture record exists in the mission's project.
+
+    Status reports can be replayed (agent restarts, restored databases), so an id that isn't
+    there must be ignored rather than break the status update on the foreign key.
+    """
+    if not isinstance(capture_id, str) or not capture_id or len(capture_id) > 36:
+        return None
+    db = object_session(mission)
+    if db is None:
+        return None
+    capture = db.get(Capture, capture_id)
+    if capture is None or capture.project_id != mission.project_id:
+        return None
+    return capture.id
 
 
 def _apply_step_results(mission: RobotMission, result: dict | None) -> None:
@@ -540,6 +622,9 @@ def _apply_step_results(mission: RobotMission, result: dict | None) -> None:
         step.navigation_goal_id = item.get("navigation_goal_id")
         step.navigation_result = item.get("navigation_result")
         step.uploaded_file_id = item.get("id")
+        capture_id = _known_capture_id(mission, item.get("capture_id"))
+        if capture_id:
+            step.capture_id = capture_id
         step.result_json = item
         step.started_at = step.started_at or mission.started_at or now
         step.completed_at = now
@@ -789,7 +874,7 @@ def create_robot_mission_schedule(
         capture_point_ids=payload.capture_point_ids,
         timezone_name=payload.timezone,
     )
-    _require_capture_available(db, robot.id, payload.robot_meta, payload.capture_mode)
+    checked_meta = _require_capture_available(db, robot.id, payload.robot_meta, payload.capture_mode)
 
     now = utc_now()
     schedule = RobotMissionSchedule(
@@ -805,7 +890,7 @@ def create_robot_mission_schedule(
         capture_point_ids_json=list(payload.capture_point_ids),
         capture_mode=payload.capture_mode,
         retry_policy_json=dict(payload.retry_policy),
-        robot_meta_json=dict(payload.robot_meta),
+        robot_meta_json=checked_meta,
         busy_policy=payload.busy_policy,
         auto_connect=payload.auto_connect,
         max_lateness_minutes=payload.max_lateness_minutes,
@@ -897,8 +982,9 @@ def update_robot_mission_schedule(
     )
     # Only a change to what is captured is checked: renaming a schedule while the LiDAR is
     # unplugged must still work.
+    checked_meta = None
     if payload.capture_mode is not None or payload.robot_meta is not None:
-        _require_capture_available(
+        checked_meta = _require_capture_available(
             db,
             schedule.robot_user_id,
             payload.robot_meta if payload.robot_meta is not None else schedule.robot_meta_json,
@@ -920,7 +1006,7 @@ def update_robot_mission_schedule(
     if payload.retry_policy is not None:
         schedule.retry_policy_json = dict(payload.retry_policy)
     if payload.robot_meta is not None:
-        schedule.robot_meta_json = dict(payload.robot_meta)
+        schedule.robot_meta_json = checked_meta
     if payload.busy_policy is not None:
         schedule.busy_policy = payload.busy_policy
     if payload.auto_connect is not None:
@@ -1090,7 +1176,7 @@ def create_robot_mission(
         project=project,
         db=db,
     )
-    _require_capture_available(db, robot.id, robot_meta, payload.capture_mode)
+    robot_meta = _require_capture_available(db, robot.id, robot_meta, payload.capture_mode)
 
     mission = RobotMission(
         robot_user_id=robot.id,
@@ -1468,8 +1554,23 @@ def post_robot_heartbeat(
         previous_heartbeat = presence_payload.get("heartbeat")
         if isinstance(previous_heartbeat, dict) and isinstance(previous_heartbeat.get("payloads"), list):
             heartbeat_payload["payloads"] = previous_heartbeat["payloads"]
+    # Manifests: kept across a heartbeat that has no report at all (agent restarting), but a
+    # report without manifests means the agent's payload drivers are off now: forget them, or
+    # SiteScope would keep offering payloads the agent no longer captures with.
+    if payload.payload_drivers is None:
+        heartbeat_payload.pop("payload_drivers", None)
+        previous_heartbeat = presence_payload.get("heartbeat")
+        if (
+            payload.payloads is None
+            and isinstance(previous_heartbeat, dict)
+            and isinstance(previous_heartbeat.get("payload_drivers"), list)
+        ):
+            heartbeat_payload["payload_drivers"] = previous_heartbeat["payload_drivers"]
     presence_payload["heartbeat"] = heartbeat_payload
     presence.payload_json = presence_payload
+    # Remember which payloads this robot has had, so a new one can be pointed out.
+    record_sightings(presence_payload, payload_catalog(presence), datetime.now(timezone.utc))
+    presence.payload_json = dict(presence_payload)
     # Liveness is measured by when this server received the heartbeat. Robot
     # clocks can drift or be reset, so a client-supplied timestamp must not be
     # able to keep an offline robot looking alive indefinitely.
@@ -2044,6 +2145,7 @@ def create_robot_command(
             raise HTTPException(status_code=404, detail="Project not found")
         _require_project_editor(project, current_user, db)
         _require_robot_project_upload_access(project, robot, db)
+    expire_unanswered(db, robot.id)
     if payload.kind == "map_start" and _robot_has_active_mission(db, robot.id):
         raise HTTPException(status_code=409, detail="The robot is running a capture. Stop it before mapping.")
 
@@ -2064,7 +2166,8 @@ def create_robot_command(
             return _command_to_response(existing)
         raise HTTPException(
             status_code=409,
-            detail=f"A {existing.kind} is already in progress for this robot",
+            detail=BUSY_WITH_PAYLOAD if is_payload_setup(existing.kind)
+            else f"A {existing.kind} is already in progress for this robot",
         )
 
     command = RobotCommand(
@@ -2135,7 +2238,10 @@ def post_robot_command_status(
     # An operator can cancel a command mid-run; that is terminal and sticky, so a late agent
     # update must not revive command history. Its physical connection state is still recorded
     # above, because the panel may have finished the bring-up in the background.
-    if command.status == "cancelled":
+    # The same goes for an "Add payload" step that was given up on.
+    if command.status == "cancelled" or (
+        is_payload_setup(command.kind) and command.status not in _ACTIVE_COMMAND_STATUSES
+    ):
         if presence_changed:
             db.commit()
         return _command_to_response(command)
@@ -2147,6 +2253,8 @@ def post_robot_command_status(
         command.detail = payload.detail
     if payload.progress_events is not None:
         command.progress_json = {"progress_events": payload.progress_events}
+    if payload.result is not None and is_payload_setup(command.kind):
+        command.progress_json = {"result": check_result_size(payload.result)}
     if payload.completed_at_utc:
         command.completed_at = payload.completed_at_utc.replace(tzinfo=None)
     elif payload.status in ("succeeded", "failed"):
@@ -2154,6 +2262,18 @@ def post_robot_command_status(
 
     db.commit()
     db.refresh(command)
+    if command.status == "succeeded" and command.kind in ("payload_save", "payload_remove"):
+        params = command.params_json or {}
+        device = params.get("device") if isinstance(params.get("device"), dict) else {}
+        log_activity(
+            db,
+            project_id=params.get("project_id"),
+            actor=db.get(User, command.requested_by_user_id) if command.requested_by_user_id else None,
+            action=f"robot.{command.kind}",
+            target_type="robot",
+            target_id=command.robot_user_id,
+            metadata={"payload_name": device.get("name") or params.get("name") or params.get("id"), "robot": command.robot_username},
+        )
     return _command_to_response(command)
 
 
@@ -2171,7 +2291,8 @@ def get_latest_robot_command(
     """The robot's newest command. kind=connection limits it to connect/disconnect (the Connect
     button), kind=map to the mapping commands (the "Record a new map" wizard)."""
     robot = _resolve_robot_user(robot_id, db)
-    stmt = select(RobotCommand).where(RobotCommand.robot_user_id == robot.id)
+    # "Add payload" steps are only for that form (GET .../payload-setup/{id} checks who asks).
+    stmt = select(RobotCommand).where(RobotCommand.robot_user_id == robot.id, not_payload_setup())
     if kind == "connection":
         stmt = stmt.where(RobotCommand.kind.in_(("connect", "disconnect")))
     elif kind == "map":
@@ -2196,7 +2317,8 @@ def cancel_robot_command(
     # UI's "cancel then retry" is always safe to call.
     if command.status in _ACTIVE_COMMAND_STATUSES:
         command.status = "cancelled"
-        command.connection = "disconnected"
+        if not is_payload_setup(command.kind):
+            command.connection = "disconnected"
         command.detail = "Cancelled by the operator."
         command.completed_at = _utc_now()
         db.commit()

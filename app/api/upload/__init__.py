@@ -10,6 +10,8 @@ upload kind:
 * `pointcloud_direct.py`    — `POST /pointcloud/direct-{init,complete}` for
                               browser → MinIO uploads via a presigned PUT.
 * `precheck.py`             — `POST /precheck-hash` for client-side dedupe.
+* `resumable.py`            — `/resumable/...` robot uploads of big files in
+                              pieces that survive a dropped connection.
 
 * `common.py`               — shared constants, dedupe, manifest helpers,
                               display-name generation, permission checks,
@@ -33,6 +35,7 @@ from . import (
     precheck,
     single,
     robot,
+    resumable,
 )
 from .cleanup import cleanup_stale_uploads
 
@@ -42,5 +45,6 @@ router.include_router(single.router)
 router.include_router(pointcloud_chunked.router)
 router.include_router(pointcloud_direct.router)
 router.include_router(robot.router)
+router.include_router(resumable.router)
 
 __all__ = ["router", "cleanup_stale_uploads"]

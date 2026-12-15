@@ -612,3 +612,48 @@ def ensure_search_trigram_indexes(engine: Engine) -> None:
             "ON rooms USING GIN (name gin_trgm_ops)"
         ))
     logger.info("Ensured pg_trgm + trigram indexes for file search")
+
+
+def ensure_file_assets_payload_columns(engine: Engine) -> None:
+    """Add file_assets.payload_json and file_assets.capture_id (flexible payload data, Phase 1).
+
+    payload_json records which robot payload produced the file; capture_id links the file to
+    its capture record (one robot stop). Both are NULL for existing rows. The captures table
+    itself is created by create_all, which runs before this.
+    """
+    inspector = inspect(engine)
+    if not inspector.has_table("file_assets"):
+        return
+    cols = {c["name"] for c in inspector.get_columns("file_assets")}
+    with engine.begin() as conn:
+        if "payload_json" not in cols:
+            conn.execute(text("ALTER TABLE file_assets ADD COLUMN payload_json JSON"))
+            logger.info("Added file_assets.payload_json column")
+        if "capture_id" not in cols:
+            conn.execute(text(
+                "ALTER TABLE file_assets ADD COLUMN capture_id VARCHAR(36) "
+                "REFERENCES captures(id) ON DELETE SET NULL"
+            ))
+            logger.info("Added file_assets.capture_id column")
+    indexes = {ix["name"] for ix in inspect(engine).get_indexes("file_assets")}
+    if "ix_file_assets_capture_id" not in indexes:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_file_assets_capture_id ON file_assets (capture_id)"
+            ))
+
+
+def ensure_robot_mission_steps_capture_id(engine: Engine) -> None:
+    """Add robot_mission_steps.capture_id (the stop's capture record). uploaded_file_id stays."""
+    inspector = inspect(engine)
+    if not inspector.has_table("robot_mission_steps"):
+        return
+    cols = {c["name"] for c in inspector.get_columns("robot_mission_steps")}
+    if "capture_id" in cols:
+        return
+    with engine.begin() as conn:
+        conn.execute(text(
+            "ALTER TABLE robot_mission_steps ADD COLUMN capture_id VARCHAR(36) "
+            "REFERENCES captures(id) ON DELETE SET NULL"
+        ))
+    logger.info("Added robot_mission_steps.capture_id column")

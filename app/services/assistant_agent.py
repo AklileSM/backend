@@ -86,8 +86,8 @@ def _tool(name: str, description: str, properties: dict[str, Any] | None = None,
 
 
 _CAPTURE_PARAM = {
-    "type": "array", "items": {"type": "string", "enum": ["image", "pointcloud"]},
-    "description": "image (360° image), pointcloud, or both.",
+    "type": "array", "items": {"type": "string"},
+    "description": "image (360° image), pointcloud, both, or another payload's output id from the facts.",
 }
 SCHEDULE_TOOLS = [
     _tool("set_fields",
@@ -103,7 +103,8 @@ SCHEDULE_TOOLS = [
               "time": {"type": "string", "description": "Time of day, 24-hour HH:MM."},
               "weekdays": {"type": "array", "items": {"type": "string"},
                            "description": "English day names, e.g. [\"Monday\", \"Friday\"]."},
-              "capture": {**_CAPTURE_PARAM, "description": "What to capture at each stop: image, pointcloud, or both."},
+              "capture": {**_CAPTURE_PARAM, "description": "What to capture at each stop: image, pointcloud, both, "
+                                                           "or another payload's output id from the facts."},
           }),
     _tool("propose_schedule",
           "When every field of the draft is filled: read the finished schedule back to the user and ask to create it."),
@@ -153,7 +154,7 @@ SCHEDULE_RULES = """Creating a schedule (a name, waypoints visited in order, a t
 - If they ask for a new or different schedule while one is being drafted, call set_fields with start_over true (plus anything they gave for the new one).
 - If they no longer want the schedule, call discard_draft."""
 
-CAPTURE_WORDS = """Capture words: "photo", "picture", "360" and "image" mean image; "scan", "3D", "lidar" and "point cloud" mean pointcloud; "both" or "everything" means both."""
+CAPTURE_WORDS = """Capture words: "photo", "picture", "360" and "image" mean image; "scan", "3D", "lidar" and "point cloud" mean pointcloud; "both" or "everything" means both. Data from the robot's other payloads (a thermal image, say) is passed as that output's id from the facts; never swap it for a photo. When the facts say a payload setting is still missing, ask for it in the facts' words."""
 
 SPEECH = """The user may be speaking, and speech recognition mishears words: "Bose" or "board" usually means both, "month day" means Monday, "room one" is room1, "casual call" can be "schedule called". Use the names in the facts and what was just asked to make sense of it. If you really can't tell, ask."""
 
@@ -227,7 +228,73 @@ def _empty_draft() -> dict[str, Any]:
 
 
 def _missing(draft: dict[str, Any]) -> list[str]:
-    return [key for key in FIELDS if not draft.get(key)]
+    missing = [key for key in FIELDS if not draft.get(key)]
+    if not missing and _missing_setting(draft) is not None:
+        missing.append("settings")
+    return missing
+
+
+def _missing_setting(draft: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """The first setting without a default that a payload in the draft still needs."""
+    _order, missing, _defaults = ra._capture_order(draft.get("capture") or [], draft.get("payload_settings"))
+    return missing[0] if missing else None
+
+
+def _question(draft: dict[str, Any], key: str) -> str:
+    if key == "settings":
+        pending = _missing_setting(draft)
+        if pending is not None:
+            return ra._setting_question(*pending)
+    return QUESTIONS.get(key, QUESTION_AFTER_READ_BACK)
+
+
+# A reply about the time or days ("make it 9am instead") is not the answer to a setting question.
+_OTHER_FIELD_RE = re.compile(
+    r"\b\d{1,2}(:\d{2})?\s*(am|pm|a\.m\.|p\.m\.)\b|\b\d{1,2}:\d{2}\b|\b(o'?clock|noon|midnight|morning|evening|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekdays?|weekends?|daily|every)\b",
+    re.I,
+)
+
+
+def _fill_settings(ctx: ra._Context, draft: dict[str, Any], text: str, asked: dict[str, Any] | None) -> dict[str, Any]:
+    """Payload settings said in this message ("a 15-second front video"), or the answer to the
+    setting question just asked. Waypoint and schedule names never count ("front door")."""
+    if not draft.get("capture"):
+        return draft
+    names = [p.name for p in ctx.points] + ([str(draft["name"])] if draft.get("name") else [])
+    clean = ra._without_names(text, names)
+    order, _missing, _defaults = ra._capture_order(draft["capture"], draft.get("payload_settings"))
+    chosen = {k: dict(v) for k, v in (draft.get("payload_settings") or {}).items()}
+    for item in order:
+        for setting in ra._payload_settings_for(item["id"]):
+            if setting.get("outputs") and not any(o in setting["outputs"] for o in item["outputs"]):
+                continue
+            if setting["key"] in chosen.get(item["id"], {}):
+                continue
+            value = ra._setting_from_text(setting, clean)
+            if value is None and asked and asked == {"payload_id": item["id"], "key": setting["key"]} \
+                    and len(clean.split()) <= 6 and not _OTHER_FIELD_RE.search(clean):
+                value = ra._parse_setting(setting, clean)
+            if value is not None:
+                chosen.setdefault(item["id"], {})[setting["key"]] = value
+    return {**draft, "payload_settings": chosen} if chosen != (draft.get("payload_settings") or {}) else draft
+
+
+def _settings_view(draft: dict[str, Any]) -> str:
+    """ "Thermal camera: colour palette Rainbow, frames to average 4" for read-backs and facts."""
+    order, _missing, _defaults = ra._capture_order(draft.get("capture") or [], draft.get("payload_settings"))
+    parts = []
+    for item in order:
+        said = []
+        for setting in ra._payload_settings_for(item["id"]):
+            if setting["key"] in item["settings"]:
+                value = item["settings"][setting["key"]]
+                label = next((o["label"] for o in setting.get("options") or [] if o["value"] == value), value)
+                unit = f" {setting['unit']}" if setting.get("unit") else ""
+                said.append(f"{setting['label'].lower()} {label}{unit}")
+        if said:
+            parts.append(f"{ra._payload_name(item['id'])}: {', '.join(said)}")
+    return "; ".join(parts)
 
 
 def _draft_view(ctx: ra._Context, draft: dict[str, Any]) -> dict[str, Any]:
@@ -238,6 +305,7 @@ def _draft_view(ctx: ra._Context, draft: dict[str, Any]) -> dict[str, Any]:
         "time": draft.get("time"),
         "weekdays": [ra.WEEKDAY_NAMES[day] for day in draft.get("weekdays") or []],
         "capture": draft.get("capture") or [],
+        "payload_settings": _settings_view(draft) or None,
     }
 
 
@@ -368,8 +436,15 @@ def _check_weekdays(values: list[Any], said: str = "", current: list[int] | None
 
 
 def _check_capture(ctx: ra._Context, values: list[Any]) -> tuple[list[str] | None, list[str]]:
-    said = ra.detect_capture(" ".join(str(value) for value in values).replace("pointcloud", "point cloud"),
-                             allow_both=True)
+    known = [c["output"] for c in ctx.captures]
+    ids = [str(value) for value in values if str(value) in known and str(value) not in ("image", "pointcloud")]
+    words = " ".join(str(value) for value in values if str(value) not in ids)
+    said = ra.detect_capture(words.replace("pointcloud", "point cloud"), allow_both=True) if words.strip() else []
+    for output in ids:
+        # Same as the words in rule mode: naming a payload's data orders all of that payload's
+        # data ("a thermal image" is the thermal camera's image and its radiometric frame).
+        group = ra._payload_group_of(output)
+        said += [o for o in (group["outputs"] if group else [output]) if o not in said]
     if not said:
         return None, [f"Capture must be image, pointcloud or both, not {values}."]
     available = ctx.available_captures()
@@ -378,6 +453,18 @@ def _check_capture(ctx: ra._Context, values: list[Any]) -> tuple[list[str] | Non
         capability = ctx.capture_capability(blocked[0]) or {}
         reason = ra._sentence(capability.get("reason")) or "It isn't available."
         return None, [f"{CAPTURE_PROBLEM} {ra._capture_label(blocked[0])} right now: {reason}"]
+    # The person asked for another payload's data (a thermal image) and the model passed
+    # something else: never swap it for a photo without asking (flexible payload data).
+    user_text = getattr(ctx, "user_text", "") or ""
+    if user_text:
+        asked = [o for o in ra.detect_capture(user_text) if o not in ("image", "pointcloud")]
+        if asked and not any(o in said for o in asked):
+            labels = ra._join([ra._capture_label(o) for o in ra._choice_outputs(ctx, asked)])
+            return None, [f"The user asked for {labels}: pass {ra._join(asked, 'or')} in capture. "
+                          "Don't capture something else instead."]
+        missing = ra.missing_payload_note(ctx.robot_id, user_text)
+        if missing:
+            return None, [f"{missing} Don't capture something else instead: tell the user and ask what to do."]
     return said, []
 
 
@@ -426,17 +513,25 @@ def set_fields(ctx: ra._Context, draft: dict[str, Any], args: dict[str, Any],
         problems += found
         if value is not None and not found:
             draft[key] = value
-    return draft, {"draft": _draft_view(ctx, draft), "missing": _missing(draft), "problems": problems}
+    draft = _fill_settings(ctx, draft, said, None)
+    missing = _missing(draft)
+    result = {"draft": _draft_view(ctx, draft), "missing": missing, "problems": problems}
+    if "settings" in missing:
+        result["ask_next"] = _question(draft, "settings")
+    return draft, result
 
 
 def summary(ctx: ra._Context, draft: dict[str, Any]) -> str:
     route = ra._join(ctx.names(draft["waypoints"]))
+    settings = _settings_view(draft)
     return (f'"{draft["name"]}": {route}, {ra.describe_when(draft["time"], draft["weekdays"])}, '
-            f"capturing {ra.describe_schedule_capture(draft['capture'])}")
+            f"capturing {ra.describe_schedule_capture(draft['capture'])}"
+            + (f" ({settings})" if settings else ""))
 
 
 def create(ctx: ra._Context, draft: dict[str, Any], enable: bool) -> ra.AssistantResult:
     capture = draft["capture"]
+    robot_meta, capture_mode, defaults_note = ra._robot_meta_for(capture, draft.get("payload_settings"))
     schedule = create_robot_mission_schedule(
         RobotMissionScheduleCreateRequest(
             name=draft["name"],
@@ -447,9 +542,9 @@ def create(ctx: ra._Context, draft: dict[str, Any], enable: bool) -> ra.Assistan
             timezone=ctx.timezone,
             weekdays=draft["weekdays"],
             enabled=enable,
-            capture_mode="panorama" if "image" in capture else "pointcloud",
+            capture_mode=capture_mode,
             retry_policy={"continue_on_failure": True},
-            robot_meta={"capture_outputs": capture, "trigger": "assistant"},
+            robot_meta=robot_meta,
         ),
         current_user=ctx.user,
         db=ctx.db,
@@ -457,6 +552,7 @@ def create(ctx: ra._Context, draft: dict[str, Any], enable: bool) -> ra.Assistan
     when = ra.describe_when(draft["time"], draft["weekdays"])
     reply = (f'Created "{schedule.name}" and switched it on. It runs {when}.' if enable
              else f'Created "{schedule.name}". It\'s switched off for now; you can turn it on from the Schedules tab.')
+    reply += defaults_note
     if not ctx.voice:
         reply += f" {ra.DEFAULT_FIELDS_NOTE}"
     return ra.AssistantResult(reply=reply, state=None, action={"type": "schedule_created", "schedule_id": schedule.id})
@@ -579,6 +675,10 @@ def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str 
             ra._ROBOT_DO_RE.search(said) or ra._SCHEDULE_TALK_RE.search(said) or any(draft.get(k) for k in FIELDS))
           else []),
     ]
+    others = [c for c in ctx.captures if c["output"] not in ("image", "pointcloud") and c["available"]]
+    if others:
+        lines.append("Other payload outputs (pass the id in capture): " + "; ".join(
+            f"{c['output']} = {c['label']} from the {c.get('payload_name') or c.get('payload_id')}" for c in others) + ".")
     if everything:
         connection = ("connected" if ctx.robot_connected
                       else "connecting" if ra._connecting(ctx) is not None else "not connected")
@@ -596,15 +696,19 @@ def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str 
     if not everything or any(draft.get(key) for key in FIELDS):
         lines += [
             f"Schedule being drafted: {json.dumps(_draft_view(ctx, draft))}.",
-            f"Still missing from it: {', '.join(_missing(draft)) or 'nothing'}.",
+            f"Still missing from it: {', '.join(_missing(draft)) or 'nothing'}."
+            + (f" Ask: {_question(draft, 'settings')}" if "settings" in _missing(draft) else ""),
             f"The finished schedule was just read back to the user: {'yes' if state.get('proposed') else 'no'}.",
         ]
     return "\n".join(lines)
 
 
 def _asking(state: dict[str, Any], reply: str) -> ra.AssistantResult:
-    """Keep the conversation open. The reply doubles as the question re-asked after a side trip."""
-    return ra.AssistantResult(reply=reply, state={**state, "question": reply, "reask": reply})
+    """Keep the conversation open. The reply doubles as the question re-asked after a side trip.
+    When a payload setting is what's missing, the next message is read as its answer."""
+    pending = _missing_setting(state.get("draft") or {}) if "settings" in _missing(state.get("draft") or {}) else None
+    asked = {"payload_id": pending[0], "key": pending[1]["key"]} if pending else None
+    return ra.AssistantResult(reply=reply, state={**state, "question": reply, "reask": reply, "asked_setting": asked})
 
 
 def _fallback(ctx: ra._Context, state: dict[str, Any], text: str) -> ra.AssistantResult:
@@ -619,6 +723,7 @@ def _fallback(ctx: ra._Context, state: dict[str, Any], text: str) -> ra.Assistan
         "time": draft.get("time"),
         "weekdays": draft.get("weekdays") or [],
         "capture": draft.get("capture") or [],
+        "payload_settings": draft.get("payload_settings") or {},
     }
     asked = ra._advance(ctx, rule_state)
     if not asked.state or not asked.state.get("awaiting"):
@@ -646,6 +751,10 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
     state = state if state and state.get("intent") == INTENT else _new_state()
     proposed_before = bool(state.get("proposed"))
     state = {**state, "draft": {**_empty_draft(), **(state.get("draft") or {})}, "proposed": False}
+    answered = _fill_settings(ctx, state["draft"], text, state.get("asked_setting"))
+    if answered != state["draft"]:
+        proposed_before = False  # a changed schedule must be read back again
+        state = {**state, "draft": answered}
     length = ("Your replies are spoken aloud: one short sentence." if ctx.voice
               else "Keep replies to one or two short sentences, longer only when a question needs it.")
     prompt = PROMPT_ALL if everything else PROMPT_SCHEDULES
@@ -670,6 +779,7 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
     tab_action: dict[str, Any] | None = None
     # Capture types asked for but unavailable: a read-back says why, so a dropped one isn't a
     # surprise. From the person's own words too, since the model may quietly leave one out.
+    ctx.user_text = text  # for _check_capture: what the person actually asked for
     notes = _unavailable_asked(ctx, text)
     for _ in range(MAX_MODEL_CALLS):
         message = model(messages, tools)
@@ -824,7 +934,7 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
         asked = _propose(ctx, state, notes)
     else:
         if reply in ("", NOTHING_DONE):
-            question = QUESTION_AFTER_READ_BACK if not missing else QUESTIONS[missing[0]]
+            question = QUESTION_AFTER_READ_BACK if not missing else _question(state["draft"], missing[0])
             reply = f"I haven't created it yet. {question}" if reply else question
         clash = ra.weekday_clash(text)
         if clash and "weekdays" in missing and "every day" not in reply.lower():
@@ -834,7 +944,7 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
         # Say what this message changed, so an edit made while a question is open isn't silent.
         # The question re-asked after a side trip stays without it.
         asked.reply = _with_changes(ctx, start_draft, state["draft"], reply,
-                                    QUESTIONS[missing[0]] if missing else QUESTION_AFTER_READ_BACK)
+                                    _question(state["draft"], missing[0]) if missing else QUESTION_AFTER_READ_BACK)
     asked.action = tab_action
     return asked
 
@@ -907,6 +1017,8 @@ def draft_of(state: dict[str, Any]) -> dict[str, Any]:
         "point_ids": list(draft.get("waypoints") or []),
         "time": draft.get("time"),
         "weekdays": list(draft.get("weekdays") or []),
-        "capture": list(draft.get("capture") or []),
-        "focus": missing[0] if missing else None,
+        "capture": [c for c in draft.get("capture") or [] if c in ("image", "pointcloud")],
+        "payloads": ra._capture_order(list(draft.get("capture") or []), draft.get("payload_settings"))[0],
+        # A payload setting is asked next to what's captured, so the page lights up that part.
+        "focus": ("capture" if missing[0] == "settings" else missing[0]) if missing else None,
     }

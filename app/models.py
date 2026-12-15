@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -169,7 +169,17 @@ class Room(Base):
 class FileAsset(Base):
     """An uploaded file stored in MinIO with its metadata in the DB.
 
-    media_type is one of: "image" | "video" | "pointcloud" | "pdf"
+    media_type is the file's *shape*, one of the keys in app/services/shapes.py:
+    "image" | "image360" | "video" | "video360" | "pointcloud" | "pdf" | "audio" |
+    "measurements" | "other". The first four are the original types. "other" means
+    "Download only": SiteScope keeps the file but has no viewer for it. Any value the
+    registry doesn't know is treated as "other".
+
+    payload_json says which robot payload produced the file, e.g.
+    {"id": "camera", "kind": "camera_360", "model": "...", "serial": "...",
+     "settings": {...}, "requested_media_type": "thermal_raw"}. NULL for human uploads.
+
+    capture_id links the file to the capture record (one robot stop) it belongs to.
 
     display_name is the canonical filename in the format <room-slug>-<YYYYMMDD>-<NNN>.<ext>
     (e.g. "room3-20260329-001.jpg"). original_name preserves what the user uploaded.
@@ -214,9 +224,14 @@ class FileAsset(Base):
     metadata_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     ai_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     ai_description_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    payload_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    capture_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("captures.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
     room: Mapped[Room] = relationship(back_populates="files")
+    capture: Mapped["Capture | None"] = relationship(back_populates="files")
     reports: Mapped[list["Report"]] = relationship(back_populates="file", cascade="all, delete-orphan")
     annotations: Mapped[list["Annotation"]] = relationship(back_populates="file", cascade="all, delete-orphan")
     comparison_drafts: Mapped[list["ComparisonDraft"]] = relationship(
@@ -626,6 +641,11 @@ class RobotMissionStep(Base):
     uploaded_file_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("file_assets.id", ondelete="SET NULL"), nullable=True
     )
+    # The capture record for this stop (all files and measurements taken there). Old
+    # missions only have uploaded_file_id; both are kept.
+    capture_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("captures.id", ondelete="SET NULL"), nullable=True
+    )
     result_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -678,3 +698,122 @@ class RobotCommand(Base):
     )
 
     robot_user: Mapped[User] = relationship(foreign_keys=[robot_user_id])
+
+
+class Capture(Base):
+    """A capture record: everything collected at one robot stop.
+
+    One row per robot stop (manual uploads may create one later). Files point here through
+    file_assets.capture_id and numbers through measurements.capture_id.
+
+    waypoint_key identifies the waypoint across visits, so a waypoint's measurements can be
+    charted over time: the capture point id when the stop was a saved capture point, else the
+    waypoint name. pose_json is the robot pose at the stop ({"x", "y", "yaw", ...}, map frame).
+    payloads_json lists the payloads present at the stop. step_index is the mission step's
+    sequence_index (the mission step links back through robot_mission_steps.capture_id).
+    """
+
+    __tablename__ = "captures"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    room_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("rooms.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    waypoint_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    waypoint_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    capture_point_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("robot_capture_points.id", ondelete="SET NULL"), nullable=True
+    )
+    mission_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("robot_missions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    step_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    robot_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    robot_username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="robot")
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    capture_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    pose_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    map_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payloads_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    room: Mapped["Room | None"] = relationship()
+    files: Mapped[list["FileAsset"]] = relationship(back_populates="capture")
+    measurements: Mapped[list["Measurement"]] = relationship(
+        back_populates="capture", cascade="all, delete-orphan", order_by="Measurement.name"
+    )
+
+
+class Measurement(Base):
+    """One number collected at a stop, e.g. temperature_max = 64.2 °C.
+
+    Names and units follow the vocabulary in PAYLOAD_DATA_PLAN.md ("Phase 0 decisions").
+    waypoint_key / waypoint_name are copied from the capture so a waypoint's history is one
+    indexed query. image_x / image_y optionally locate the value on the image it came from
+    (normalised 0-1), and file_id names that file.
+    """
+
+    __tablename__ = "measurements"
+    __table_args__ = (
+        Index("ix_measurements_series", "project_id", "waypoint_key", "name", "captured_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    capture_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("captures.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    waypoint_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    waypoint_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    value: Mapped[float] = mapped_column(Float, nullable=False)
+    unit: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payload_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    payload_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    image_x: Mapped[float | None] = mapped_column(Float, nullable=True)
+    image_y: Mapped[float | None] = mapped_column(Float, nullable=True)
+    file_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("file_assets.id", ondelete="SET NULL"), nullable=True
+    )
+    metadata_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    capture: Mapped["Capture | None"] = relationship(back_populates="measurements")
+
+
+class MeasurementThreshold(Base):
+    """The alert line drawn on a waypoint's measurement chart.
+
+    A value above max_value or below min_value is shown as out of range. Notifications are not
+    built yet (see "Later" in PAYLOAD_DATA_PLAN.md).
+    """
+
+    __tablename__ = "measurement_thresholds"
+    __table_args__ = (
+        UniqueConstraint("project_id", "waypoint_key", "name", name="uq_measurement_thresholds_series"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    waypoint_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    min_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    updated_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )

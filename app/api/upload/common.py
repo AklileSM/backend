@@ -21,12 +21,14 @@ from sqlalchemy.orm import Session, joinedload
 from app.config import get_settings
 from app.models import FileAsset, ProjectMember, Room, User
 from app.services.activity import log_activity
+from app.services.shapes import OTHER, SHAPES, allowed_media_types, is_known
 
 settings = get_settings()
 
-# Frontend dispatches on these four, any other value is rejected at the API
-# boundary with 400.
-_ALLOWED_MEDIA = frozenset({"image", "video", "pointcloud", "pdf"})
+# Every shape in the registry (app/services/shapes.py). The human /single route
+# rejects any other value with 400; the robot route stores unknown values as
+# "other" instead (see _resolve_robot_media_type).
+_ALLOWED_MEDIA = allowed_media_types()
 
 # Chunk sizes when streaming an upload to disk.  32 MB for pointclouds (large
 # files, fewer request boundaries); 1 MB for the smaller media types.
@@ -37,11 +39,17 @@ _UPLOAD_CHUNK = 1 * 1024 * 1024
 # `upload_id` keeps cleanup trivial.
 _POINTCLOUD_UPLOAD_DIR = Path(tempfile.gettempdir()) / "a6_pointcloud_uploads"
 
-_CANONICAL_EXTENSION: dict[str, str] = {
-    "image": ".jpg",
-    "video": ".mp4",
-    "pointcloud": ".laz",
-    "pdf": ".pdf",
+_CANONICAL_EXTENSION: dict[str, str] = {key: shape.canonical_extension for key, shape in SHAPES.items()}
+
+# What a file's content type must look like for each viewable shape. A robot
+# upload whose file doesn't match (e.g. "image" but the file is a raw .insv) is
+# stored as "other" (download only) rather than rejected or shown broken.
+_CONTENT_PREFIX: dict[str, tuple[str, ...]] = {
+    "image": ("image/",),
+    "image360": ("image/",),
+    "video": ("video/",),
+    "video360": ("video/",),
+    "audio": ("audio/",),
 }
 
 
@@ -166,11 +174,45 @@ def _build_object_name(room_id: str, capture_date: date, display_name: str) -> s
 
 
 def _bucket_for_media_type(media_type: str) -> str:
-    if media_type == "pointcloud":
+    bucket = SHAPES[media_type].bucket if media_type in SHAPES else "images"
+    if bucket == "pointclouds":
         return settings.minio_bucket_pointclouds
-    if media_type == "pdf":
+    if bucket == "pdfs":
         return settings.minio_bucket_pdfs
     return settings.minio_bucket_images
+
+
+def _guess_content_type(filename: str | None, declared: str | None) -> str:
+    return (
+        declared
+        or mimetypes.guess_type(filename or "")[0]
+        or "application/octet-stream"
+    )
+
+
+def _looks_like_pdf(filename: str | None, content_type: str | None) -> bool:
+    return "pdf" in (content_type or "").lower() or (filename or "").lower().endswith(".pdf")
+
+
+def _resolve_robot_media_type(
+    media_type: str | None, filename: str | None, declared_content_type: str | None
+) -> tuple[str, str | None]:
+    """Decide how a robot upload is stored. Returns (stored shape, requested type if different).
+
+    Robot uploads are never refused for their type: a value the registry doesn't know, or a
+    file whose content doesn't fit its declared shape, is kept as "other" (download only) and
+    the type the robot asked for is remembered in the file's payload details.
+    """
+    requested = (media_type or "").strip().lower()[:64] or None
+    if not requested or not is_known(requested):
+        return OTHER, requested
+    content_type = _guess_content_type(filename, declared_content_type).lower()
+    prefixes = _CONTENT_PREFIX.get(requested)
+    if prefixes and not content_type.startswith(prefixes):
+        return OTHER, requested
+    if requested == "pdf" and not _looks_like_pdf(filename, content_type):
+        return OTHER, requested
+    return requested, None
 
 
 def _pointcloud_upload_path(upload_id: str) -> Path:

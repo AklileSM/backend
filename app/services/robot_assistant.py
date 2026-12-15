@@ -16,6 +16,7 @@ import difflib
 import json
 import logging
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone as dt_timezone
 from typing import Any, Callable
@@ -43,6 +44,7 @@ from app.models import (
     User,
 )
 from app.services import assistant_files
+from app.services.payload_catalog import payload_catalog
 from app.services.robot_capabilities import SUPPORTED_OUTPUTS, capture_capabilities
 from app.schemas import (
     RobotCommandCreateRequest,
@@ -437,12 +439,16 @@ _ORDINALS = {"first": 0, "second": 1, "third": 2}
 
 
 def detect_capture(text: str, *, allow_both: bool = False) -> list[str]:
-    """Capture types the user actually named. Nothing is ever added that was not said."""
+    """Capture types the user actually named. Nothing is ever added that was not said.
+
+    Payloads beyond the camera and LiDAR are named by their own words ("thermal"), which are
+    taken out first so "a thermal image" is never also a 360° image."""
+    text, extra = _strip_payload_words(text)
     image = bool(_IMAGE_RE.search(text))
     pointcloud = bool(_POINTCLOUD_RE.search(text))
     if allow_both and _BOTH_RE.search(text):
         image = pointcloud = True
-    return [kind for kind, wanted in (("image", image), ("pointcloud", pointcloud)) if wanted]
+    return [kind for kind, wanted in (("image", image), ("pointcloud", pointcloud)) if wanted] + extra
 
 
 def yes_or_no(text: str, parsed: _LazyParse | None = None) -> str | None:
@@ -647,12 +653,14 @@ def _join(items: list[str], last: str = "and") -> str:
 
 def describe_capture(capture: list[str]) -> str:
     labels = {"image": "a 360° image", "pointcloud": "a point cloud"}
-    return _join([labels[kind] for kind in ("image", "pointcloud") if kind in capture])
+    extra = [_article(_capture_label(kind)) for kind in capture if kind not in labels]
+    return _join([labels[kind] for kind in ("image", "pointcloud") if kind in capture] + extra)
 
 
 def describe_schedule_capture(capture: list[str]) -> str:
     labels = {"image": "360° images", "pointcloud": "point clouds"}
-    return _join([labels[kind] for kind in ("image", "pointcloud") if kind in capture])
+    extra = [f"{_capture_label(kind)}s" for kind in capture if kind not in labels]
+    return _join([labels[kind] for kind in ("image", "pointcloud") if kind in capture] + extra)
 
 
 def describe_days(days: list[int]) -> str:
@@ -684,6 +692,298 @@ def normalize_name(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Payloads beyond the camera and LiDAR (flexible payload data, Phase 2).
+#
+# The robot's drivers describe themselves (services/payload_catalog.py). Their outputs are
+# offered next to the 360° image and point cloud, recognised by their own words (a thermal
+# camera's "thermal"), ordered with their settings (only settings without a default are asked
+# for; defaults are named in the reply), and explained when they can't be done. Nothing here
+# changes a single word for the camera and LiDAR.
+# ---------------------------------------------------------------------------
+
+# What the robot reports right now, set for the duration of one message (handle_message).
+_PAYLOAD_CAPTURES: ContextVar[list[dict[str, Any]]] = ContextVar("assistant_payload_captures", default=[])
+_PAYLOAD_CATALOG: ContextVar[list[dict[str, Any]]] = ContextVar("assistant_payload_catalog", default=[])
+# The message being answered, so settings said in the request ("a 15-second front video") are used.
+_MESSAGE_TEXT: ContextVar[str] = ContextVar("assistant_message_text", default="")
+
+# Words that say nothing about which payload is meant.
+_GENERIC_PAYLOAD_WORDS = {
+    "camera", "cameras", "sensor", "sensors", "imager", "payload", "device", "image", "images", "frame",
+    "frames", "scan", "scans", "data", "reading", "readings", "photo", "photos",
+    "picture", "pictures", "raw", "file", "files", "the", "and", "for", "with", "simulated", "simulation",
+    "point", "cloud", "clouds", "lidar", "360",
+}
+_PAYLOAD_FOLLOW_WORDS = r"(?:\s+(?:images?|pictures?|photos?|scans?|readings?|frames?|videos?|data|camera|maps?))?"
+
+# Kinds of data people ask for by name, so the assistant can say which payload is needed when
+# the robot has none (decision 7: it never suggests one unprompted).
+_KNOWN_KINDS: list[tuple[re.Pattern, str, str, str]] = [
+    (re.compile(r"\b(thermal|infra-?red|heat ?maps?)" + _PAYLOAD_FOLLOW_WORDS, re.I),
+     "thermal_camera", "a thermal camera", "thermal images"),
+    (re.compile(r"\b(acoustic|ultrasonic|ultrasound|sound camera|leak (?:noise|sound)s?)" + _PAYLOAD_FOLLOW_WORDS, re.I),
+     "acoustic_imager", "an acoustic imager", "acoustic images"),
+    (re.compile(r"\b(gas|methane|co2|carbon monoxide)\s+(?:readings?|levels?|leaks?|measurements?|data)\b", re.I),
+     "gas_sensor", "a gas sensor", "gas readings"),
+]
+
+
+def _extra_capabilities() -> list[dict[str, Any]]:
+    return [c for c in _PAYLOAD_CAPTURES.get() if c["output"] not in SUPPORTED_OUTPUTS and c.get("payload_id")]
+
+
+def _article(phrase: str) -> str:
+    return f"an {phrase}" if phrase[:1].lower() in "aeiou" else f"a {phrase}"
+
+
+def _kind_phrase(kind: str | None) -> str:
+    return _article((kind or "payload").replace("_", " "))
+
+
+def _payload_groups() -> list[dict[str, Any]]:
+    """One entry per extra payload: its outputs, labels and the words that name it."""
+    groups: dict[str, dict[str, Any]] = {}
+    for cap in _extra_capabilities():
+        group = groups.setdefault(cap["payload_id"], {
+            "id": cap["payload_id"], "kind": cap.get("payload_kind"), "name": cap.get("payload_name"),
+            "outputs": [], "labels": [], "available": cap["available"], "reason": cap.get("reason"),
+        })
+        group["outputs"].append(cap["output"])
+        group["labels"].append(cap["label"])
+    for group in groups.values():
+        words: list[str] = []
+        # Kind and output labels only: a display name ("Front USB camera") would make everyday
+        # words ("front") order a payload.
+        sources = [str(group["kind"] or "").replace("_", " "), *group["labels"]]
+        for source in sources:
+            for word in re.findall(r"[A-Za-z][A-Za-z\-]{2,}", source):
+                word = word.lower()
+                if word not in _GENERIC_PAYLOAD_WORDS and word not in words:
+                    words.append(word)
+        group["pattern"] = (
+            re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b" + _PAYLOAD_FOLLOW_WORDS, re.I)
+            if words else None
+        )
+    return list(groups.values())
+
+
+def _payload_group_of(output: str) -> dict[str, Any] | None:
+    return next((g for g in _payload_groups() if output in g["outputs"]), None)
+
+
+def _strip_payload_words(text: str) -> tuple[str, list[str]]:
+    """Take the extra payloads' words out of the text: (what is left, outputs they name)."""
+    outputs: list[str] = []
+    for group in _payload_groups():
+        if group["pattern"] is not None and group["pattern"].search(text):
+            outputs.extend(o for o in group["outputs"] if o not in outputs)
+            text = group["pattern"].sub(" ", text)
+    # Data the robot has no payload for at all: "a thermal image" must not become a photo.
+    installed = {c.get("payload_kind") for c in _PAYLOAD_CAPTURES.get()}
+    for pattern, kind, _device, _data in _KNOWN_KINDS:
+        if kind not in installed:
+            text = pattern.sub(" ", text)
+    return text, outputs
+
+
+def missing_payload_note(robot_id: str, text: str) -> str | None:
+    """When someone asks for data the robot has no payload for at all, say so plainly."""
+    installed = {c.get("payload_kind") for c in _PAYLOAD_CAPTURES.get()}
+    for pattern, kind, device, data in _KNOWN_KINDS:
+        if kind not in installed and pattern.search(text):
+            return f"{robot_id} can't collect {data}: it has no {device.split(' ', 1)[1]} installed."
+    return None
+
+
+def _payload_settings_for(payload_id: str) -> list[dict[str, Any]]:
+    entry = next((p for p in _PAYLOAD_CATALOG.get() if p["id"] == payload_id), None)
+    return list(entry["settings"]) if entry else []
+
+
+def _payload_name(payload_id: str) -> str:
+    entry = next((p for p in _PAYLOAD_CATALOG.get() if p["id"] == payload_id), None)
+    return entry["name"] if entry else payload_id.replace("_", " ")
+
+
+def _capture_order(capture: list[str], chosen: dict[str, dict[str, Any]] | None) -> tuple[list[dict[str, Any]], list[tuple[str, dict[str, Any]]], list[str]]:
+    """(extra payload order, settings still to ask for, defaults used) for a capture list."""
+    order: list[dict[str, Any]] = []
+    missing: list[tuple[str, dict[str, Any]]] = []
+    defaults: list[str] = []
+    for output in capture:
+        if output in SUPPORTED_OUTPUTS:
+            continue
+        group = _payload_group_of(output)
+        if group is None:
+            continue
+        item = next((p for p in order if p["id"] == group["id"]), None)
+        if item is None:
+            item = {"id": group["id"], "outputs": [], "settings": {}}
+            order.append(item)
+        item["outputs"].append(output)
+    for item in order:
+        given = (chosen or {}).get(item["id"]) or {}
+        for setting in _payload_settings_for(item["id"]):
+            if setting.get("outputs") and not any(o in setting["outputs"] for o in item["outputs"]):
+                continue
+            if setting["key"] in given:
+                item["settings"][setting["key"]] = given[setting["key"]]
+            elif "default" in setting:
+                value = setting["default"]
+                label = next((o["label"] for o in setting.get("options") or [] if o["value"] == value), value)
+                unit = f" {setting['unit']}" if setting.get("unit") else ""
+                defaults.append(f"{setting['label'].lower()} {label}{unit}")
+            else:
+                missing.append((item["id"], setting))
+    return order, missing, defaults
+
+
+def _setting_hint(setting: dict[str, Any]) -> str:
+    if setting["type"] == "enum":
+        return _join([o["label"] for o in setting.get("options") or []], "or")
+    if setting["type"] in ("number", "integer"):
+        low, high = setting.get("min"), setting.get("max")
+        unit = f" {setting['unit']}" if setting.get("unit") else ""
+        if low is not None and high is not None:
+            return f"{low:g} to {high:g}{unit}"
+        if low is not None:
+            return f"at least {low:g}{unit}"
+        if high is not None:
+            return f"up to {high:g}{unit}"
+        return "a number"
+    if setting["type"] == "boolean":
+        return "yes or no"
+    return ""
+
+
+_UNIT_WORDS = {
+    "s": r"(?:s|sec|secs|seconds?)", "min": r"(?:min|mins|minutes?)", "m": r"(?:m|metres?|meters?)",
+    "°": r"(?:°|deg|degrees?)", "hz": r"(?:hz|hertz)",
+}
+
+
+def _setting_from_text(setting: dict[str, Any], text: str) -> Any:
+    """A setting the person already gave in their request, or None."""
+    if not text:
+        return None
+    lowered = text.lower()
+    if setting["type"] == "enum":
+        for option in setting.get("options") or []:
+            for word in {option["label"].lower(), option["value"].lower()}:
+                if word and re.search(rf"\b{re.escape(word)}\b", lowered):
+                    return option["value"]
+        return None
+    if setting["type"] in ("number", "integer") and setting.get("unit"):
+        unit = _UNIT_WORDS.get(setting["unit"].lower(), re.escape(setting["unit"].lower()))
+        words = " ".join(_NUMBER_WORDS.get(w, w) for w in re.findall(r"[\w.°]+|-", lowered))
+        match = re.search(rf"(\d+(?:\.\d+)?)\s*-?\s*{unit}\b", words)
+        return _parse_setting(setting, match.group(1)) if match else None
+    return None
+
+
+def _settings_said(ctx: "_Context", state: dict[str, Any]) -> dict[str, Any]:
+    """Fill the ordered payloads' settings from the request itself, so they aren't asked again."""
+    # Waypoint and schedule names are names: "front door check" is not a direction.
+    names = [p.name for p in ctx.points] + ([str(state["name"])] if state.get("name") else [])
+    text = _without_names(_MESSAGE_TEXT.get(), names)
+    order, _missing, _defaults = _capture_order(state.get("capture") or [], state.get("payload_settings"))
+    chosen = {k: dict(v) for k, v in (state.get("payload_settings") or {}).items()}
+    heard = list(state.get("settings_heard") or [])
+    changed = False
+    for item in order:
+        for setting in _payload_settings_for(item["id"]):
+            if setting.get("outputs") and not any(o in setting["outputs"] for o in item["outputs"]):
+                continue
+            if setting["key"] in chosen.get(item["id"], {}):
+                continue
+            value = _setting_from_text(setting, text)
+            if value is not None:
+                chosen.setdefault(item["id"], {})[setting["key"]] = value
+                label = next((o["label"] for o in setting.get("options") or [] if o["value"] == value), value)
+                unit = f" {setting['unit']}" if setting.get("unit") else ""
+                heard.append(f"{setting['label'].lower()} {label}{unit}")
+                changed = True
+    # Settings read from the request are said back, so a misheard one is noticed.
+    return {**state, "payload_settings": chosen, "settings_heard": heard} if changed else state
+
+
+def _setting_question(payload_id: str, setting: dict[str, Any]) -> str:
+    if setting.get("question"):
+        return str(setting["question"])
+    hint = _setting_hint(setting)
+    return (f"What {setting['label'].lower()} should the {_payload_name(payload_id)} use"
+            f"{f' ({hint})' if hint else ''}?")
+
+
+def _parse_setting(setting: dict[str, Any], text: str) -> Any:
+    """The answer to a setting question, or None when it isn't one."""
+    kind = setting["type"]
+    if kind == "enum":
+        lowered = text.lower()
+        for option in setting.get("options") or []:
+            if re.search(rf"\b{re.escape(option['label'].lower())}\b", lowered) or \
+                    re.search(rf"\b{re.escape(option['value'].lower())}\b", lowered):
+                return option["value"]
+        return None
+    if kind in ("number", "integer"):
+        words = " ".join(_NUMBER_WORDS.get(w.lower(), w) for w in re.findall(r"[\w.\-]+", text))
+        match = re.search(r"-?\d+(?:\.\d+)?", words)
+        if not match:
+            return None
+        number = float(match.group())
+        if kind == "integer":
+            if number != int(number):
+                return None
+            number = int(number)
+        if setting.get("min") is not None and number < setting["min"]:
+            return None
+        if setting.get("max") is not None and number > setting["max"]:
+            return None
+        return number
+    if kind == "boolean":
+        answer = yes_or_no(text)
+        return True if answer == "yes" else False if answer == "no" else None
+    text = text.strip()
+    return text[: setting.get("max_length") or 200] or None
+
+
+def _ask_payload_setting(ctx: "_Context", state: dict[str, Any], prefix: str) -> AssistantResult | None:
+    """Ask for the first setting without a default that an ordered payload still needs."""
+    _order, missing, _defaults = _capture_order(state.get("capture") or [], state.get("payload_settings"))
+    if not missing:
+        return None
+    payload_id, setting = missing[0]
+    question = _setting_question(payload_id, setting)
+    return _ask(state, "payload_setting", question, prefix=prefix,
+                pending_setting={"payload_id": payload_id, "key": setting["key"]})
+
+
+def _robot_meta_for(capture: list[str], chosen: dict[str, dict[str, Any]] | None) -> tuple[dict[str, Any], str, str]:
+    """(robot_meta, capture_mode, defaults sentence) for an order from the assistant."""
+    legacy = [kind for kind in ("image", "pointcloud") if kind in capture]
+    order, _missing, defaults = _capture_order(capture, chosen)
+    if not order:
+        return ({"capture_outputs": capture, "trigger": "assistant"},
+                "panorama" if "image" in capture else "pointcloud", "")
+    payloads = [{"id": "camera", "outputs": ["image"], "settings": {}}] if "image" in legacy else []
+    if "pointcloud" in legacy:
+        payloads.append({"id": "lidar", "outputs": ["pointcloud"], "settings": {}})
+    for item in order:  # one entry per payload: a photo and a video are both the camera
+        same = next((p for p in payloads if p["id"] == item["id"]), None)
+        if same is None:
+            payloads.append(item)
+        else:
+            same["outputs"] = same["outputs"] + [o for o in item["outputs"] if o not in same["outputs"]]
+            same["settings"] = {**same["settings"], **item["settings"]}
+    meta: dict[str, Any] = {"payloads": payloads, "trigger": "assistant"}
+    if legacy:
+        meta["capture_outputs"] = legacy
+    mode = "panorama" if "image" in legacy else "pointcloud" if legacy else "payloads"
+    note = f" I used the default {_join(defaults)}." if defaults else ""
+    return meta, mode, note
+
+
 @dataclass
 class AssistantResult:
     reply: str
@@ -711,6 +1011,11 @@ class _Context:
     # What the robot can capture right now (services/robot_capabilities.py). Empty means unknown:
     # everything SiteScope supports is offered.
     captures: list[dict[str, Any]] = field(default_factory=list)
+    # The robot's payload catalogue (services/payload_catalog.py): settings for ordering.
+    payloads: list[dict[str, Any]] = field(default_factory=list)
+    # The person's message being answered by the agent (assistant_agent.py checks the model's
+    # capture against it).
+    user_text: str = ""
     # How much of the conversation the language model runs (services/assistant_agent.py):
     # "off", "schedules" or "all", and the model call it uses.
     agent_mode: str = "off"
@@ -777,14 +1082,37 @@ def _sentence(text: str | None) -> str:
 
 
 def _capture_label(output: str) -> str:
-    return SUPPORTED_OUTPUTS.get(output, output)
+    if output in SUPPORTED_OUTPUTS:
+        return SUPPORTED_OUTPUTS[output]
+    capability = next((c for c in _PAYLOAD_CAPTURES.get() if c["output"] == output), None)
+    return capability["label"] if capability else output.replace("_", " ")
+
+
+def _choice_outputs(ctx: _Context, outputs: list[str]) -> list[str]:
+    """One output per payload for a question (a thermal camera is "a thermal image", not every
+    file it makes)."""
+    seen: set[str] = set()
+    chosen = []
+    for output in outputs:
+        group = _payload_group_of(output) if output not in SUPPORTED_OUTPUTS else None
+        key = group["id"] if group else output
+        if key not in seen:
+            seen.add(key)
+            chosen.append(output)
+    return chosen
 
 
 def capture_choices(ctx: _Context) -> str:
     """The capture types on offer, for a question: "a 360° image, a point cloud, or both"."""
-    labels = [f"a {_capture_label(output)}" for output in ctx.available_captures()]
-    if len(labels) == 2:
+    outputs = _choice_outputs(ctx, ctx.available_captures())
+    labels = [_article(_capture_label(output)) for output in outputs]
+    # "both" means the 360° image and the point cloud (detect_capture), nothing else.
+    if len(labels) == 2 and set(outputs) == {"image", "pointcloud"}:
         return f"{labels[0]}, {labels[1]}, or both"
+    if len(labels) == 2:
+        return f"{labels[0]} or {labels[1]}"
+    if len(labels) > 2:
+        return f"{', '.join(labels[:-1])}, or {labels[-1]}"
     return _join(labels) if labels else "nothing"
 
 
@@ -792,14 +1120,16 @@ def capture_options(ctx: _Context) -> str:
     """What the robot can capture right now, and why anything else can't be."""
     available = ctx.available_captures()
     missing = " ".join(
-        f"A {item['label']} isn't possible right now: {_sentence(item['reason'])}"
-        for item in ctx.captures if not item["available"]
+        f"{_article(item['label'])[:1].upper()}{_article(item['label'])[1:]} isn't possible right now: "
+        f"{_sentence(item['reason'])}"
+        for item in ctx.captures
+        if not item["available"] and item["output"] in _choice_outputs(ctx, [c["output"] for c in ctx.captures])
     )
     if not available:
         return f"The robot can't capture anything right now. {missing}".strip()
     if len(available) == 1:
         return f"Right now I can only capture {capture_choices(ctx)}. {missing}".strip()
-    return f"I can capture {capture_choices(ctx)}."
+    return f"I can capture {capture_choices(ctx)}. {missing}".strip()
 
 
 def capabilities_full(ctx: _Context) -> str:
@@ -820,6 +1150,9 @@ def _capture_gate(ctx: _Context, state: dict[str, Any], prefix: str, where: str)
         return None
     capability = ctx.capture_capability(blocked[0]) or {}
     why = f"I can't take a {_capture_label(blocked[0])} right now: {_sentence(capability.get('reason'))} "
+    if blocked[0] not in SUPPORTED_OUTPUTS:
+        reason = f" {_sentence(capability.get('reason'))}" if capability.get("reason") else ""
+        why = f"That needs {_kind_phrase(capability.get('payload_kind'))}, and none is connected to {ctx.robot_id}.{reason} "
     state = {**state, "capture": []}
     if len(available) == 1:
         return _ask(state, "capture", f"Should I capture {capture_choices(ctx)} {where} instead?",
@@ -986,9 +1319,17 @@ def _mission_points(mission: RobotMission) -> list[str]:
 
 
 def _mission_capture(mission: RobotMission) -> list[str]:
-    outputs = (mission.robot_meta_json or {}).get("capture_outputs")
-    if isinstance(outputs, list) and outputs:
-        return [kind for kind in ("image", "pointcloud") if kind in outputs]
+    meta = mission.robot_meta_json or {}
+    outputs = meta.get("capture_outputs")
+    legacy = [kind for kind in ("image", "pointcloud") if isinstance(outputs, list) and kind in outputs]
+    # Other payloads ordered with robot_meta.payloads (e.g. a thermal-only mission).
+    extra = [
+        str(output)
+        for item in meta.get("payloads") or [] if isinstance(item, dict) and item.get("id") not in ("camera", "lidar")
+        for output in item.get("outputs") or []
+    ]
+    if legacy or extra:
+        return legacy + extra
     return ["pointcloud"] if mission.capture_mode == "pointcloud" else ["image"]
 
 
@@ -1277,15 +1618,16 @@ def _today(ctx: _Context):
 def _start_mission(ctx: _Context, state: dict[str, Any]) -> AssistantResult:
     point_ids = [entry["id"] for entry in state["waypoints"]]
     capture = state["capture"]
+    robot_meta, capture_mode, defaults_note = _robot_meta_for(capture, state.get("payload_settings"))
     mission = create_robot_mission(
         RobotMissionCreateRequest(
             robot_id=ctx.robot_id,
             project_slug=ctx.project.slug,
             capture_point_ids=point_ids,
-            capture_mode="panorama" if "image" in capture else "pointcloud",
+            capture_mode=capture_mode,
             capture_date=_today(ctx),
             retry_policy={"continue_on_failure": True},
-            robot_meta={"capture_outputs": capture, "trigger": "assistant"},
+            robot_meta=robot_meta,
         ),
         current_user=ctx.user,
         db=ctx.db,
@@ -1295,7 +1637,9 @@ def _start_mission(ctx: _Context, state: dict[str, Any]) -> AssistantResult:
         reply = f"Going to {names[0]} and capturing {describe_capture(capture)}."
     else:
         reply = f"Going to {', then '.join(names)}, capturing {describe_capture(capture)} at each stop."
-    return _done(reply, {"type": "mission_started", "mission_id": mission.id})
+    heard = state.get("settings_heard") or []
+    heard_note = f" Using {_join(heard)}, as you asked." if heard else ""
+    return _done(reply + heard_note + defaults_note, {"type": "mission_started", "mission_id": mission.id})
 
 
 def _advance_go_to(ctx: _Context, state: dict[str, Any], prefix: str = "") -> AssistantResult:
@@ -1319,6 +1663,10 @@ def _advance_go_to(ctx: _Context, state: dict[str, Any], prefix: str = "") -> As
             prefix=prefix,
             reask=f"What should I capture at {_join(names)}: {capture_choices(ctx)}?",
         )
+    state = _settings_said(ctx, state)
+    setting_question = _ask_payload_setting(ctx, state, prefix)
+    if setting_question is not None:
+        return setting_question
     if _active_mission(ctx) is not None:
         return _done(f"{prefix}The robot is busy with another capture. Say stop to cancel it first.")
     if not ctx.robot_connected and (ctx.connect_ok or state.get("connect_ok")):
@@ -1343,6 +1691,7 @@ def _advance_go_to(ctx: _Context, state: dict[str, Any], prefix: str = "") -> As
 def _create_schedule(ctx: _Context, state: dict[str, Any]) -> AssistantResult:
     point_ids = [entry["id"] for entry in state["waypoints"]]
     capture = state["capture"]
+    robot_meta, capture_mode, defaults_note = _robot_meta_for(capture, state.get("payload_settings"))
     schedule = create_robot_mission_schedule(
         RobotMissionScheduleCreateRequest(
             name=state["name"],
@@ -1353,17 +1702,20 @@ def _create_schedule(ctx: _Context, state: dict[str, Any]) -> AssistantResult:
             timezone=ctx.timezone,
             weekdays=state["weekdays"],
             enabled=False,
-            capture_mode="panorama" if "image" in capture else "pointcloud",
+            capture_mode=capture_mode,
             retry_policy={"continue_on_failure": True},
-            robot_meta={"capture_outputs": capture, "trigger": "assistant"},
+            robot_meta=robot_meta,
         ),
         current_user=ctx.user,
         db=ctx.db,
     )
     route = " → ".join(ctx.names(point_ids))
+    heard = state.get("settings_heard") or []
+    heard_note = f" Using {_join(heard)}, as you asked." if heard else ""
     summary = (
         f'Created "{schedule.name}": {route}, {describe_when(state["time"], state["weekdays"])}, '
-        f"capturing {describe_schedule_capture(capture)}. {DEFAULT_FIELDS_NOTE} "
+        f"capturing {describe_schedule_capture(capture)}."
+        f"{heard_note}{defaults_note} {DEFAULT_FIELDS_NOTE} "
     )
     question = "Do you want me to enable this schedule?"
     return AssistantResult(
@@ -1425,6 +1777,10 @@ def _advance_schedule(ctx: _Context, state: dict[str, Any], prefix: str = "") ->
             prefix=prefix,
             reask=f"What should it capture at each stop: {capture_choices(ctx)}?",
         )
+    state = _settings_said(ctx, state)
+    setting_question = _ask_payload_setting(ctx, state, prefix)
+    if setting_question is not None:
+        return setting_question
     result = _create_schedule(ctx, state)
     result.reply = prefix + result.reply
     return result
@@ -2577,6 +2933,21 @@ def _fill_slot(ctx: _Context, state: dict[str, Any], text: str, parsed: _LazyPar
             return _done("OK, I won't start. Connect the robot and ask me again.")
         return None
 
+    if awaiting == "payload_setting":
+        pending = state.get("pending_setting") or {}
+        setting = next((s for s in _payload_settings_for(pending.get("payload_id", ""))
+                        if s["key"] == pending.get("key")), None)
+        if setting is None:
+            return None
+        value = _parse_setting(setting, text)
+        if value is None:
+            hint = _setting_hint(setting)
+            return AssistantResult(reply=f"Please give {setting['label'].lower()}{f': {hint}' if hint else ''}.",
+                                   state=state)
+        chosen = {k: dict(v) for k, v in (state.get("payload_settings") or {}).items()}
+        chosen.setdefault(pending["payload_id"], {})[setting["key"]] = value
+        return _advance(ctx, {**state, "payload_settings": chosen, "pending_setting": None, "awaiting": None})
+
     if awaiting == "capture":
         heard = _BOTH_MISHEARD_RE.sub("both", _without_names(text, [p.name for p in ctx.points]))
         capture = detect_capture(heard, allow_both=True)
@@ -2807,13 +3178,41 @@ def handle_message(
     """`agent_model` stands in for the agent's model in tests; passing one without `agent_mode`
     means "schedules". `agent_mode` overrides the ASSISTANT_AGENT setting. `page` is the app page
     the person is on."""
-    result = _handle_message(
-        db=db, user=user, project_slug=project_slug, robot_id=robot_id, message=message, state=state,
-        timezone=timezone, robot_connected=robot_connected, voice=voice, event=event, history=history,
-        parser=parser, chatter=chatter, mission_id=mission_id, agent_model=agent_model, agent_mode=agent_mode,
-        page=page, view_room=view_room, view_date=view_date,
+    robot = db.scalar(select(User).where(or_(User.id == robot_id, User.username == robot_id)))
+    presence = (
+        db.scalar(select(RobotPresence).where(RobotPresence.robot_user_id == robot.id)) if robot is not None else None
     )
-    result.draft = draft_of(result.state)
+    captures_token = _PAYLOAD_CAPTURES.set(capture_capabilities(presence))
+    catalog_token = _PAYLOAD_CATALOG.set(payload_catalog(presence))
+    text_token = _MESSAGE_TEXT.set(message or "")
+    try:
+        result = _handle_message(
+            db=db, user=user, project_slug=project_slug, robot_id=robot_id, message=message, state=state,
+            timezone=timezone, robot_connected=robot_connected, voice=voice, event=event, history=history,
+            parser=parser, chatter=chatter, mission_id=mission_id, agent_model=agent_model, agent_mode=agent_mode,
+            page=page, view_room=view_room, view_date=view_date,
+        )
+        # Data the robot has no payload for: say so, whatever else the reply is about. Waypoint
+        # names don't count ("thermal room"), and a schedule name is just a name.
+        # Nor does opening something: a thermal image already stored can be looked at without the camera.
+        note = None
+        # "Open the files page and take a thermal image" still asks the robot for one.
+        looking = ((result.action or {}).get("type") in ("open_file", "open_page")
+                   and not _ROBOT_DO_RE.search(message or ""))
+        if not event and not looking and (state or {}).get("awaiting") != "name":
+            project = db.scalar(select(Project).where(Project.slug == project_slug))
+            names = list(db.scalars(select(RobotCapturePoint.name).where(
+                RobotCapturePoint.project_id == project.id))) if project is not None else []
+            # ... nor a schedule's name said in the same breath ("a schedule called thermal check").
+            names += [str(st["name"]) for st in (state, result.state) if isinstance(st, dict) and st.get("name")]
+            note = missing_payload_note(robot_id, _without_names(message, names))
+        if note and note not in (result.reply or ""):
+            result.reply = f"{note} {result.reply}".strip()
+        result.draft = draft_of(result.state)
+    finally:
+        _PAYLOAD_CAPTURES.reset(captures_token)
+        _PAYLOAD_CATALOG.reset(catalog_token)
+        _MESSAGE_TEXT.reset(text_token)
     return result
 
 
@@ -2824,16 +3223,20 @@ def draft_of(state: dict[str, Any] | None) -> dict[str, Any] | None:
     if not state or state.get("soft") or state.get("intent") not in ("go_to", "create_schedule"):
         return None
     point_ids = [entry["id"] for entry in state.get("waypoints") or [] if entry.get("id")]
+    capture = state.get("capture") or []
+    payloads, _missing, _defaults = _capture_order(capture, state.get("payload_settings"))
     if state["intent"] == "go_to":
-        return {"kind": "route", "point_ids": point_ids, "capture": state.get("capture") or [],
-                "focus": state.get("awaiting")}
+        return {"kind": "route", "point_ids": point_ids,
+                "capture": [c for c in capture if c in SUPPORTED_OUTPUTS],
+                "payloads": payloads, "focus": state.get("awaiting")}
     return {
         "kind": "schedule",
         "name": state.get("name") or "",
         "point_ids": point_ids,
         "time": state.get("time"),
         "weekdays": state.get("weekdays") or [],
-        "capture": state.get("capture") or [],
+        "capture": [c for c in capture if c in SUPPORTED_OUTPUTS],
+        "payloads": payloads,
         "focus": state.get("awaiting"),
     }
 
@@ -2916,6 +3319,7 @@ def _handle_message(
         chatter=chatter or chat_with_llm,
         connect_ok=connect_ok,
         captures=capture_capabilities(presence),
+        payloads=payload_catalog(presence),
         page=page,
         view_room=view_room,
         view_date=view_date,

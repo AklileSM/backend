@@ -8,7 +8,8 @@ concern:
                     surface.
 * `details.py`    — membership-gated, on-demand file and capture metadata for
                     the explorer's asset-details modal.
-* `quality_export.py` — filtered estimate + streaming research CSV export.
+* `quality_export.py` — filtered estimate + streaming capture-attempt CSV export.
+* `mission_summary_export.py` — mission coverage and waypoint outcome CSV.
 * `serve.py`      — proxy-streaming of file bytes from MinIO: `/url`,
                     `/thumbnail`, `/content`, and the Potree
                     `/pointcloud/{path}` route. HTTP Range requests and
@@ -29,7 +30,15 @@ covering every endpoint that used to live in the old file.
 
 from fastapi import APIRouter
 
-from . import details, explorer, mutations, pointcloud, quality_export, serve
+from . import (
+    details,
+    explorer,
+    mutations,
+    pointcloud,
+    quality_export,
+    mission_summary_export,
+    serve,
+)
 
 # Splice route lists onto a single composed router. `include_router` cannot
 # be used here because some original routes use `path=""` paired with `"/"`
@@ -41,6 +50,7 @@ router = APIRouter()
 for _sub in (
     explorer.router,
     quality_export.router,
+    mission_summary_export.router,
     details.router,
     serve.router,
     mutations.router,

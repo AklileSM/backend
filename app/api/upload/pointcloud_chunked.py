@@ -38,6 +38,7 @@ from app.api.deps import get_current_user
 from app.config import get_settings
 from app.database import SessionLocal, get_db
 from app.models import FileAsset, Room, User
+from app.services.captures import apply_capture_link, resolve_capture_link
 from app.schemas import UploadResponse
 from app.services.pointcloud import submit_conversion
 from app.services.storage import storage_service
@@ -195,6 +196,7 @@ def complete_pointcloud_upload(
         "conversion_status": "uploading",
     }
     activity_source: str | None = None
+    capture_link = None
     robot_meta_raw = meta.get("robot_meta")
     if robot_meta_raw:
         try:
@@ -202,6 +204,13 @@ def complete_pointcloud_upload(
             activity_source = "robot"
         except json.JSONDecodeError:
             logger.warning("Ignoring malformed robot_meta in manifest for upload %s", upload_id)
+        else:
+            # Flexible payload data: the robot puts its stop's capture_id and the
+            # payload description in robot_meta, so large clouds are linked too.
+            if isinstance(metadata_json["robot"], dict):
+                capture_link = resolve_capture_link(
+                    db, project_id=room.project_id, robot_meta=metadata_json["robot"]
+                )
 
     asset = FileAsset(
         room_id=room.id,
@@ -217,6 +226,7 @@ def complete_pointcloud_upload(
         metadata_json=metadata_json,
     )
     db.add(asset)
+    apply_capture_link(db, asset, capture_link)
     db.commit()
     db.refresh(asset)
 
@@ -242,6 +252,8 @@ def complete_pointcloud_upload(
         media_type=asset.media_type,
         file_name=asset.display_name,
         capture_date=asset.capture_date,
+        capture_id=asset.capture_id,
+        notes=list((asset.payload_json or {}).get("capture_link_notes") or []),
     )
 
 

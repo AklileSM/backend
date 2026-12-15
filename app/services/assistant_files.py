@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.api.robot_missions import _require_project_access
 from app.models import FileAsset, Project, Room, User
+from app.services.shapes import SHAPES, group_for
 
 _MONTHS = {
     "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3, "april": 4, "apr": 4, "may": 5,
@@ -29,7 +30,10 @@ _DATE_RES = [
 ]
 _RELATIVE_RE = re.compile(r"\b(today|yesterday)(?:['’]s)?\b", re.I)
 MEDIA_LABELS = {"image": ("image", "images"), "pointcloud": ("point cloud", "point clouds"),
-                "video": ("video", "videos"), "pdf": ("PDF", "PDFs")}
+                "video": ("video", "videos"), "pdf": ("PDF", "PDFs"), "image360": ("360° image", "360° images"),
+                "video360": ("360° video", "360° videos"), "audio": ("audio recording", "audio recordings"),
+                "measurements": ("measurement file", "measurement files"),
+                "other": ("download-only file", "download-only files")}
 
 
 def named_date(text: str, today: date) -> date | None:
@@ -136,7 +140,8 @@ def files_shown(db: Session, project: Project, room: Room | None, day: date | No
     if day is not None:
         query = query.where(FileAsset.capture_date == day)
     if kind is not None:
-        query = query.where(FileAsset.media_type == kind)
+        # "Image" is everything on the Images tab, 360° ones included; the same for videos.
+        query = query.where(FileAsset.media_type.in_([s.key for s in SHAPES.values() if s.group == group_for(kind)]))
     if room is not None:
         query = query.order_by(FileAsset.capture_date.desc(), FileAsset.display_name.asc())
     else:

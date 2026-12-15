@@ -1,12 +1,13 @@
 """Which capture types a robot can do right now.
 
-A capture type is available only when SiteScope can process its output AND the robot reports the
-payload for it as detected (robot/payloads.py, sent with each heartbeat). A payload whose output
-SiteScope has no pipeline for is never offered, however capable; a supported output whose
-payload is unplugged or silent is unavailable, with the robot's reason.
+Built on the payload catalogue (app/services/payload_catalog.py): the robot's drivers describe
+what they output, and SiteScope decides what it can show (app/services/shapes.py). A capture
+type (an *output*, e.g. "image", "pointcloud", "thermal_image") is available when its payload
+is installed and connected; an output with no viewer is still offered, kept for download.
 
-Agents that predate payload reporting send no `payloads`, so nothing is known: every supported
-type stays available, as before, rather than blocking captures until the robot is updated.
+Agents that predate payload reporting send no `payloads`, so nothing is known: the camera and
+LiDAR outputs stay available, as before, rather than blocking captures until the robot is
+updated. Agents that report today's per-output `payloads` get exactly today's answers.
 """
 
 from __future__ import annotations
@@ -14,21 +15,20 @@ from __future__ import annotations
 from typing import Any
 
 from app.models import RobotPresence
+from app.services.payload_catalog import OUTPUT_ALIASES, payload_catalog
 
-# The outputs SiteScope can ingest and show, in the order they are offered.
+# The two outputs every SiteScope robot has had, in the order they are offered. Kept for code
+# and messages that name them; the full list now comes from the robot's manifests.
 SUPPORTED_OUTPUTS: dict[str, str] = {
     "image": "360° image",
     "pointcloud": "point cloud",
 }
 
-_OUTPUT_ALIASES = {
-    "image": "image", "panorama": "image",
-    "pointcloud": "pointcloud", "point_cloud": "pointcloud", "pcd": "pointcloud", "lidar": "pointcloud",
-}
+_OUTPUT_ALIASES = OUTPUT_ALIASES
 
 
 def reported_payloads(presence: RobotPresence | None) -> list[dict[str, Any]] | None:
-    """The robot's last payload report, or None when it has never sent one."""
+    """The robot's last per-output payload report, or None when it has never sent one."""
     if presence is None or not isinstance(presence.payload_json, dict):
         return None
     heartbeat = presence.payload_json.get("heartbeat")
@@ -37,29 +37,31 @@ def reported_payloads(presence: RobotPresence | None) -> list[dict[str, Any]] | 
 
 
 def capture_capabilities(presence: RobotPresence | None) -> list[dict[str, Any]]:
-    payloads = reported_payloads(presence)
+    """One entry per output the robot's payloads produce:
+    {output, label, available, reported, payload_name, reason, payload_id, payload_kind,
+     shape, has_viewer, download_only_note}."""
     capabilities = []
-    for output, label in SUPPORTED_OUTPUTS.items():
-        if payloads is None:
-            capabilities.append({"output": output, "label": label, "available": True, "reported": False,
-                                 "payload_name": None, "reason": None})
+    for payload in payload_catalog(presence):
+        # A driver that reuses another payload's output name is listed (unavailable, with the
+        # reason) but never offers that output: the payload that has the name keeps it.
+        if payload.get("clash"):
             continue
-        matching = [item for item in payloads if item.get("output") == output]
-        detected = next((item for item in matching if item.get("detected")), None)
-        if detected is not None:
-            capabilities.append({"output": output, "label": label, "available": True, "reported": True,
-                                 "payload_name": detected.get("name"), "reason": None})
-            continue
-        missing = matching[0] if matching else None
-        capabilities.append({
-            "output": output,
-            "label": label,
-            "available": False,
-            "reported": True,
-            "payload_name": missing.get("name") if missing else None,
-            "reason": (missing.get("detail") if missing else None)
-            or f"The robot has no payload for a {label}.",
-        })
+        for output in payload["outputs"]:
+            capabilities.append({
+                "output": output["id"],
+                "label": output["label"],
+                "available": payload["available"],
+                "reported": payload["reported"],
+                "payload_name": payload["name"] if payload["reported"] else None,
+                "reason": payload["reason"],
+                "payload_id": payload["id"],
+                "payload_kind": payload["kind"],
+                "shape": output["shape"],
+                "has_viewer": output["has_viewer"],
+                "download_only_note": None if output["has_viewer"] else (
+                    "This is kept for download; SiteScope can't display it."
+                ),
+            })
     return capabilities
 
 
@@ -68,13 +70,25 @@ def available_outputs(presence: RobotPresence | None) -> list[str]:
 
 
 def requested_outputs(robot_meta: dict[str, Any] | None, capture_mode: str | None) -> list[str]:
-    """The capture types a mission or schedule asks for, read the way the robot agent reads them."""
-    raw = (robot_meta or {}).get("capture_outputs")
+    """The capture types a mission or schedule asks for, read the way the robot agent reads them:
+    ``payloads`` (manifest orders), else ``capture_outputs``, else ``capture_mode``."""
+    meta = robot_meta or {}
+    payloads = meta.get("payloads")
+    if isinstance(payloads, list) and payloads:
+        outputs: list[str] = []
+        for item in payloads:
+            if isinstance(item, dict) and isinstance(item.get("outputs"), list):
+                for output in item["outputs"]:
+                    output = _OUTPUT_ALIASES.get(str(output).strip().lower(), str(output).strip())
+                    if output not in outputs:
+                        outputs.append(output)
+        return outputs
+    raw = meta.get("capture_outputs")
     if isinstance(raw, str):
         raw = raw.split(",")
     if isinstance(raw, list):
-        outputs = {_OUTPUT_ALIASES.get(str(item).strip().lower()) for item in raw}
-        return [output for output in SUPPORTED_OUTPUTS if output in outputs]
+        wanted = {_OUTPUT_ALIASES.get(str(item).strip().lower()) for item in raw}
+        return [output for output in SUPPORTED_OUTPUTS if output in wanted]
     return ["pointcloud"] if (capture_mode or "").lower() == "pointcloud" else ["image"]
 
 
@@ -83,6 +97,8 @@ def unavailable_detail(presence: RobotPresence | None, outputs: list[str]) -> st
     by_output = {item["output"]: item for item in capture_capabilities(presence)}
     for output in outputs:
         capability = by_output.get(output)
+        if capability is None and output not in SUPPORTED_OUTPUTS:
+            return f"The robot has no payload that produces {output.replace('_', ' ')}."
         if capability is not None and not capability["available"]:
             return f"The robot can't take a {capability['label']} right now: {capability['reason']}"
     return None

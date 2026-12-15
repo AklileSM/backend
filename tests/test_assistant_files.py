@@ -69,6 +69,27 @@ class FileTests(unittest.TestCase):
                                  "Opened the Files page on 7 October 2026: 2 images and 1 point cloud.")
                 self.assertEqual(self.missions(), [])
 
+    def test_files_from_other_payloads_are_named_and_opened(self) -> None:
+        day = date(2026, 12, 1)
+        for kind, name in (("audio", "a.wav"), ("image360", "b.jpg"), ("other", "c.dzt"), ("other", "d.dzt")):
+            self.add_file(2, kind, day, name)
+        self.db.commit()
+        self.say("go to 1st of December 2026", text("I don't know how."))
+        self.assertEqual(self.result.reply, "Opened the Files page on 1 December 2026: 1 audio recording, "
+                                            "1 360° image and 2 download-only files.")
+        self.say("open the last file from December 1", text("I don't know how."))
+        self.assertTrue(self.result.reply.startswith("Opened d.dzt"), self.result.reply)
+        self.say("open the first image from December 1", text("I don't know how."))  # a 360° one is an image too
+        self.assertTrue(self.result.reply.startswith("Opened b.jpg"), self.result.reply)
+
+    def test_opening_a_stored_picture_needs_no_payload(self) -> None:
+        self.say("open the first image in room 5 from the thermal camera", text("I don't know how."))
+        self.assertEqual(self.result.action["type"], "open_file")
+        self.assertNotIn("can't collect", self.result.reply)
+        self.state = None
+        self.say("open room 5 and take a thermal image", text("I don't know how."))
+        self.assertIn("can't collect thermal images", self.result.reply)
+
     def test_a_day_without_captures_names_the_closest_ones(self) -> None:
         self.say("go to the 1st of November 2026", text("I don't know how."))
         self.assertIsNone(self.result.action)

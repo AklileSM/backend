@@ -1,12 +1,12 @@
 """On-demand asset metadata for the explorer Details modal."""
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_current_user
 from app.database import get_db
-from app.models import FileAsset, ProjectMember, Room, User
+from app.models import Capture, FileAsset, Measurement, ProjectMember, Room, User
 from app.schemas import FileAssetDetailsResponse
 
 router = APIRouter()
@@ -60,4 +60,25 @@ def get_file_asset_details(
         created_at=asset.created_at,
         metadata=dict(asset.metadata_json or {}),
         can_delete=can_delete,
+        payload=dict(asset.payload_json) if isinstance(asset.payload_json, dict) else None,
+        capture=_capture_summary(db, asset.capture_id),
     )
+
+
+def _capture_summary(db: Session, capture_id: str | None) -> dict | None:
+    if not capture_id:
+        return None
+    capture = db.get(Capture, capture_id)
+    if capture is None:
+        return None
+    count = db.scalar(select(func.count(Measurement.id)).where(Measurement.capture_id == capture.id))
+    return {
+        "id": capture.id,
+        "waypoint_name": capture.waypoint_name,
+        "waypoint_key": capture.waypoint_key,
+        "captured_at": capture.captured_at.isoformat(),
+        "mission_id": capture.mission_id,
+        "step_index": capture.step_index,
+        "robot_username": capture.robot_username,
+        "measurement_count": int(count or 0),
+    }

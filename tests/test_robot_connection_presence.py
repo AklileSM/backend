@@ -76,6 +76,68 @@ class RobotConnectionPresenceTests(unittest.TestCase):
 
             self.assertEqual(response.connection, "connected")
 
+    def test_heartbeat_reconciles_active_connect_command(self) -> None:
+        with Session(self.engine, expire_on_commit=False) as db:
+            robot = User(username="robot-1", password_hash="x", is_robot=True)
+            db.add(robot)
+            db.flush()
+            command = RobotCommand(
+                robot_user_id=robot.id,
+                robot_username=robot.username,
+                kind="connect",
+                status="running",
+                connection="connecting",
+            )
+            db.add(command)
+            db.commit()
+
+            post_robot_heartbeat(
+                robot.username,
+                RobotHeartbeatRequest(
+                    robot_id=robot.username,
+                    status="idle",
+                    connection="connected",
+                ),
+                current_user=robot,
+                db=db,
+            )
+
+            db.refresh(command)
+            self.assertEqual(command.status, "succeeded")
+            self.assertEqual(command.connection, "connected")
+            self.assertIsNotNone(command.completed_at)
+            self.assertIn("Reconciled from robot heartbeat", command.detail or "")
+
+    def test_heartbeat_does_not_reconcile_cancelled_connect_command(self) -> None:
+        with Session(self.engine, expire_on_commit=False) as db:
+            robot = User(username="robot-1", password_hash="x", is_robot=True)
+            db.add(robot)
+            db.flush()
+            command = RobotCommand(
+                robot_user_id=robot.id,
+                robot_username=robot.username,
+                kind="connect",
+                status="cancelled",
+                connection="disconnected",
+            )
+            db.add(command)
+            db.commit()
+
+            post_robot_heartbeat(
+                robot.username,
+                RobotHeartbeatRequest(
+                    robot_id=robot.username,
+                    status="idle",
+                    connection="connected",
+                ),
+                current_user=robot,
+                db=db,
+            )
+
+            db.refresh(command)
+            self.assertEqual(command.status, "cancelled")
+            self.assertEqual(command.connection, "disconnected")
+
     def test_late_success_updates_presence_without_reviving_cancelled_command(self) -> None:
         with Session(self.engine, expire_on_commit=False) as db:
             robot = User(username="robot-1", password_hash="x", is_robot=True)

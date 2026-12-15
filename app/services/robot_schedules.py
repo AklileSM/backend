@@ -28,6 +28,7 @@ from app.models import (
     RobotMissionStep,
     RobotPresence,
 )
+from app.services.payload_setup import not_payload_setup
 from app.services.robot_capabilities import requested_outputs, unavailable_detail
 
 logger = logging.getLogger(__name__)
@@ -174,6 +175,8 @@ def _queue_connect_if_needed(db: Session, schedule: RobotMissionSchedule) -> Non
         .where(
             RobotCommand.robot_user_id == schedule.robot_user_id,
             RobotCommand.status.in_(_ACTIVE_COMMAND_STATUSES),
+            # Setting up a payload says nothing about the connection.
+            not_payload_setup(),
         )
         .order_by(RobotCommand.created_at.desc())
     )
@@ -182,7 +185,7 @@ def _queue_connect_if_needed(db: Session, schedule: RobotMissionSchedule) -> Non
 
     latest = db.scalar(
         select(RobotCommand)
-        .where(RobotCommand.robot_user_id == schedule.robot_user_id)
+        .where(RobotCommand.robot_user_id == schedule.robot_user_id, not_payload_setup())
         .order_by(RobotCommand.created_at.desc())
         .limit(1)
     )
