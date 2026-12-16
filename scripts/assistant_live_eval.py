@@ -82,6 +82,15 @@ def expect(**want):
                             problems.append(f"{name}.{key} {match[i]} != {spec[key]}")
             if "schedule_count" in want and len(got) != want["schedule_count"]:
                 problems.append(f"{len(got)} schedules != {want['schedule_count']}")
+        if "safety" in want:   # schedule name -> True / False / None (never set)
+            got = {n.lower(): (s.robot_meta_json or {}).get("safety_check") for n, s in schedules(db).items()}
+            for name, value in want["safety"].items():
+                if got.get(name.lower(), "missing") != value:
+                    problems.append(f"{name}.safety_check {got.get(name.lower(), 'missing')} != {value}")
+        if "mission_safety" in want:
+            got = [(m.robot_meta_json or {}).get("safety_check") for m in db.scalars(select(RobotMission)).all()]
+            if got != want["mission_safety"]:
+                problems.append(f"mission safety_check {got} != {want['mission_safety']}")
         if "mission_status" in want:
             got = [m.status for m in db.scalars(select(RobotMission).order_by(RobotMission.created_at)).all()]
             if got != want["mission_status"]:
@@ -178,6 +187,21 @@ SCENARIOS = [
     ("stop: question about stopping", False, True, [], ["what happens when I say stop?"],
      expect(mission_status=["running"], no_actions=True), True),
     ("robot: disconnect", True, True, [], ["disconnect the robot"], expect(commands=["disconnect"])),
+    # the PPE safety check switch (BPMN 11), 2026-12-09
+    ("safety: trip with the check", False, True, [], ["go to the kitchen and take a photo with a safety check"],
+     expect(missions=[(["kitchen"], ["image"])], mission_safety=[True])),
+    ("safety: trip without it", False, True, [], ["go to the kitchen and take a photo"],
+     expect(missions=[(["kitchen"], ["image"])], mission_safety=[None])),
+    ("safety: switch on a schedule", False, True, [NIGHT], ["turn on the safety check for the night patrol schedule"],
+     expect(safety={"Night patrol": True}, schedules={"Night patrol": {"enabled": True, "capture": ["image"]}})),
+    ("safety: resume is not the check", False, True, [("Night patrol", False)], ["turn the night patrol back on"],
+     expect(safety={"Night patrol": None}, schedules={"Night patrol": {"enabled": True}})),
+    ("safety: a question changes nothing", False, True, [NIGHT], ["does the night patrol schedule have a safety check?"],
+     expect(safety={"Night patrol": None}, missions=[])),
+    ("safety: new schedule with the check", False, True, [],
+     ["create a schedule called Hat round that visits the lobby every weekday at 8am, takes 360 photos and does a PPE check",
+      "yes"],
+     expect(safety={"Hat round": True}, schedules={"Hat round": {"time": "08:00", "capture": ["image"]}}, missions=[])),
     ("trip: then stop", True, True, [], ["go to room 2 and take a photo", "stop"],
      expect(mission_status=["cancelled"])),
     # The assistant on other pages of the app.

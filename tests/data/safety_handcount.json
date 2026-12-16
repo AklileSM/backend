@@ -1,0 +1,451 @@
+{
+ "_note": "Hand count of every worker in the 4 test panoramas (camera operator excluded), read by eye. lon/lat in degrees (0 = panorama centre column); top_lat/bottom_lat = head and feet of the body box; hard_hat/vest: yes / no / ? (can't tell). Used by backend/scripts/safety_eval.py.",
+ "panoramas": {
+  "20241014/room02": {
+   "title": "Room 02 - Oct 14",
+   "size": [
+    11904,
+    5952
+   ],
+   "workers": [
+    {
+     "lon": -142.67,
+     "lat": -8.78,
+     "top_lat": -5.7,
+     "bottom_lat": -11.85,
+     "width_deg": 4.93,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "crouching by the door"
+    },
+    {
+     "lon": -134.05,
+     "lat": -12.42,
+     "top_lat": -2.85,
+     "bottom_lat": -21.99,
+     "width_deg": 8.53,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": -91.66,
+     "lat": -29.48,
+     "top_lat": -14.22,
+     "bottom_lat": -44.73,
+     "width_deg": 12.79,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "red scarf"
+    },
+    {
+     "lon": -64.66,
+     "lat": -17.78,
+     "top_lat": -10.91,
+     "bottom_lat": -24.64,
+     "width_deg": 9.0,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "bending, behind"
+    },
+    {
+     "lon": -59.68,
+     "lat": -27.82,
+     "top_lat": -11.85,
+     "bottom_lat": -43.78,
+     "width_deg": 14.21,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "head scarf"
+    },
+    {
+     "lon": -47.37,
+     "lat": -14.46,
+     "top_lat": -5.7,
+     "bottom_lat": -23.22,
+     "width_deg": 7.58,
+     "hard_hat": "yes",
+     "vest": "no",
+     "note": "blue coveralls - NO VEST"
+    },
+    {
+     "lon": -43.34,
+     "lat": -17.54,
+     "top_lat": -10.43,
+     "bottom_lat": -24.64,
+     "width_deg": 8.05,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "behind"
+    },
+    {
+     "lon": -42.87,
+     "lat": -29.24,
+     "top_lat": -13.75,
+     "bottom_lat": -44.73,
+     "width_deg": 9.95,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": 18.47,
+     "lat": -36.72,
+     "top_lat": -19.43,
+     "bottom_lat": -54.01,
+     "width_deg": 19.89,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "next to the camera"
+    },
+    {
+     "lon": 162.71,
+     "lat": -15.64,
+     "top_lat": -6.17,
+     "bottom_lat": -25.12,
+     "width_deg": 5.21,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "by the door"
+    },
+    {
+     "lon": 168.16,
+     "lat": -10.2,
+     "top_lat": -3.33,
+     "bottom_lat": -17.06,
+     "width_deg": 5.68,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "in the doorway"
+    },
+    {
+     "lon": 166.5,
+     "lat": -5.93,
+     "top_lat": -3.33,
+     "bottom_lat": -8.54,
+     "width_deg": 3.32,
+     "hard_hat": "?",
+     "vest": "?",
+     "note": "in the doorway, behind"
+    }
+   ]
+  },
+  "20241009/room03": {
+   "title": "Room 03 - Oct 9",
+   "size": [
+    11904,
+    5952
+   ],
+   "workers": [
+    {
+     "lon": -82.89,
+     "lat": -29.95,
+     "top_lat": -15.17,
+     "bottom_lat": -44.73,
+     "width_deg": 13.26,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": -63.57,
+     "lat": -14.7,
+     "top_lat": -5.51,
+     "bottom_lat": -23.89,
+     "width_deg": 9.28,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "at the box"
+    },
+    {
+     "lon": -55.42,
+     "lat": -11.57,
+     "top_lat": -3.99,
+     "bottom_lat": -19.15,
+     "width_deg": 5.12,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": -30.32,
+     "lat": -22.65,
+     "top_lat": -9.49,
+     "bottom_lat": -35.82,
+     "width_deg": 12.32,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "at the scaffold"
+    },
+    {
+     "lon": -5.45,
+     "lat": -28.58,
+     "top_lat": -14.7,
+     "bottom_lat": -42.45,
+     "width_deg": 10.89,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "at the scaffold"
+    },
+    {
+     "lon": 11.75,
+     "lat": -37.67,
+     "top_lat": -21.33,
+     "bottom_lat": -54.01,
+     "width_deg": 19.71,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "back to camera"
+    },
+    {
+     "lon": 17.53,
+     "lat": -27.49,
+     "top_lat": -12.33,
+     "bottom_lat": -42.64,
+     "width_deg": 8.91,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": 11.84,
+     "lat": -22.99,
+     "top_lat": -15.64,
+     "bottom_lat": -30.33,
+     "width_deg": 6.25,
+     "hard_hat": "?",
+     "vest": "yes",
+     "note": "half hidden"
+    },
+    {
+     "lon": 44.05,
+     "lat": -25.35,
+     "top_lat": -10.91,
+     "bottom_lat": -39.8,
+     "width_deg": 12.69,
+     "hard_hat": "no",
+     "vest": "yes",
+     "note": "turban - NO HARD HAT"
+    },
+    {
+     "lon": 49.26,
+     "lat": -12.66,
+     "top_lat": -7.78,
+     "bottom_lat": -17.54,
+     "width_deg": 5.31,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "behind, hidden"
+    },
+    {
+     "lon": 54.28,
+     "lat": -22.89,
+     "top_lat": -10.91,
+     "bottom_lat": -34.88,
+     "width_deg": 8.53,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": 76.45,
+     "lat": -17.4,
+     "top_lat": -8.06,
+     "bottom_lat": -26.73,
+     "width_deg": 6.63,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "by the lift"
+    }
+   ]
+  },
+  "20241014/room06": {
+   "title": "Room 06 - Oct 14",
+   "size": [
+    11904,
+    5952
+   ],
+   "workers": [
+    {
+     "lon": -99.47,
+     "lat": -33.17,
+     "top_lat": -18.77,
+     "bottom_lat": -47.57,
+     "width_deg": 12.88,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": -23.21,
+     "lat": 31.72,
+     "top_lat": 40.25,
+     "bottom_lat": 23.2,
+     "width_deg": 7.58,
+     "hard_hat": "?",
+     "vest": "yes",
+     "note": "up on the lift"
+    },
+    {
+     "lon": 56.84,
+     "lat": -41.84,
+     "top_lat": -33.93,
+     "bottom_lat": -49.75,
+     "width_deg": 13.64,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "crouching"
+    },
+    {
+     "lon": 79.77,
+     "lat": -41.13,
+     "top_lat": -28.24,
+     "bottom_lat": -54.01,
+     "width_deg": 22.74,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": 104.87,
+     "lat": -36.72,
+     "top_lat": -19.43,
+     "bottom_lat": -54.01,
+     "width_deg": 16.11,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": 134.05,
+     "lat": -20.66,
+     "top_lat": -8.35,
+     "bottom_lat": -32.98,
+     "width_deg": 10.04,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "at the ladder"
+    },
+    {
+     "lon": 144.0,
+     "lat": -23.55,
+     "top_lat": -10.62,
+     "bottom_lat": -36.49,
+     "width_deg": 9.85,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "orange coveralls"
+    },
+    {
+     "lon": 150.82,
+     "lat": -14.93,
+     "top_lat": -8.06,
+     "bottom_lat": -21.8,
+     "width_deg": 5.68,
+     "hard_hat": "no",
+     "vest": "yes",
+     "note": "turban - NO HARD HAT"
+    },
+    {
+     "lon": 154.71,
+     "lat": -21.66,
+     "top_lat": -9.96,
+     "bottom_lat": -33.36,
+     "width_deg": 8.53,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "on the phone"
+    }
+   ]
+  },
+  "20241011/room03": {
+   "title": "Room 03 - Oct 11",
+   "size": [
+    11904,
+    5952
+   ],
+   "workers": [
+    {
+     "lon": -135.19,
+     "lat": -4.89,
+     "top_lat": 7.09,
+     "bottom_lat": -16.88,
+     "width_deg": 6.63,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "on the scaffold"
+    },
+    {
+     "lon": -110.08,
+     "lat": -2.76,
+     "top_lat": 7.57,
+     "bottom_lat": -13.09,
+     "width_deg": 7.58,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "on the scaffold"
+    },
+    {
+     "lon": -93.79,
+     "lat": 16.19,
+     "top_lat": 23.67,
+     "bottom_lat": 8.7,
+     "width_deg": 7.96,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "top of the scaffold"
+    },
+    {
+     "lon": -87.63,
+     "lat": 15.24,
+     "top_lat": 21.78,
+     "bottom_lat": 8.7,
+     "width_deg": 5.12,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "top of the scaffold"
+    },
+    {
+     "lon": -50.4,
+     "lat": -24.31,
+     "top_lat": -10.91,
+     "bottom_lat": -37.72,
+     "width_deg": 7.58,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": -41.02,
+     "lat": -31.65,
+     "top_lat": -16.12,
+     "bottom_lat": -47.19,
+     "width_deg": 14.21,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": ""
+    },
+    {
+     "lon": -30.13,
+     "lat": -12.47,
+     "top_lat": -5.22,
+     "bottom_lat": -19.72,
+     "width_deg": 5.68,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "orange vest"
+    },
+    {
+     "lon": -15.92,
+     "lat": -22.65,
+     "top_lat": -9.49,
+     "bottom_lat": -35.82,
+     "width_deg": 11.37,
+     "hard_hat": "yes",
+     "vest": "yes",
+     "note": "orange vest"
+    }
+   ]
+  }
+ }
+}

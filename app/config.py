@@ -46,6 +46,47 @@ class Settings(BaseSettings):
     vision_api_url: str = "http://192.168.50.103:11434/v1/chat/completions"
     vision_model: str = "qwen3-vl:8b"
 
+    # PPE safety check on panoramas (services/safety_check.py): Ollama's native chat endpoint,
+    # which takes a JSON schema as "format". Tested with qwen3-vl:8b and gemma4:26b (see the
+    # comparison notes: gemma is faster but less willing to answer "no").
+    safety_check_url: str = "http://192.168.50.103:11434/api/chat"
+    safety_check_model: str = "gemma4:26b"
+    # Order of the model's box numbers: "xyxy" ([x1, y1, x2, y2], Qwen-VL), "yxyx" ([y1, x1, y2, x2],
+    # Gemma / Gemini), or "auto" (yxyx for gemma/gemini model names, otherwise xyxy).
+    safety_check_box_order: str = "auto"
+    safety_check_timeout_seconds: float = 120.0
+    # Which pipeline runs a check: "detector" (services/safety_detect.py: person detector + body
+    # keypoints from the vision worker, the model above only judges one person crop at a time) or
+    # "vlm" (services/safety_check.py: the model above finds and judges everyone itself).
+    safety_check_pipeline: str = "detector"
+    # Vision worker (vision_worker/app.py): person detector and body keypoints, next to Ollama.
+    vision_worker_url: str = "http://127.0.0.1:8090"
+    # Model that judges hard hat / vest on one person crop in the detector pipeline (empty =
+    # safety_check_model). qwen3.8:27b: 3/3 violations, 0 false flags on the 41-worker hand count;
+    # gemma4:26b called blue hard hats "turban" / "cap" (2 false flags).
+    safety_judge_model: str = "qwen3.8:27b"
+    # Run the safety check automatically on every newly uploaded 360° panorama (e.g. from the robot).
+    # Off still checks the panoramas of robot trips and schedules that have their own safety switch
+    # on (robot_meta.safety_check, api/safety.py start_check_for_upload).
+    safety_check_auto: bool = False
+    # Second opinion ("master", services/safety_master.py): a cloud model re-judges the people the
+    # local judge flagged or was unsure about, plus a random share of the ones it passed. It can
+    # confirm a flag, add one, or hand a disagreement to a person; it never clears a flag on its own.
+    # Off by default: when on, person crops (faces visible) leave the network to the gateway below.
+    # Gemini 3.8 Flash: 3/3 violations, 0 false flags on the 41-worker hand count (2026-11-24).
+    safety_master_enabled: bool = False
+    safety_master_model: str = "@vertexai/gemini-3.8-flash"
+    # OpenAI-style chat endpoint; default: NYU's Portkey AI gateway (needs the NYU network or VPN).
+    safety_master_url: str = "https://ai-gateway.apps.cloud.rt.nyu.edu/v1/chat/completions"
+    # Gateway key. Set it in the environment or backend/.env, never in code or a commit.
+    portkey_api_key: str = ""
+    # Share (0-1) of people the local judge called compliant that the master checks anyway:
+    # the only way to catch the local judge's misses.
+    safety_master_spot_check: float = 0.1
+    safety_master_timeout_seconds: float = 60.0
+    # Answer limit. Gemini spends tokens on hidden reasoning before the JSON, so keep it high.
+    safety_master_max_tokens: int = 3000
+
     # Robot assistant: Ollama's native chat endpoint, which takes a JSON schema as "format".
     assistant_api_url: str = "http://192.168.50.103:11434/api/chat"
     assistant_model: str = "gemma4:e4b"
@@ -58,7 +99,7 @@ class Settings(BaseSettings):
     assistant_tts_url: str = "http://192.168.50.103:8880/v1/audio/speech"
     assistant_tts_voice: str = "af_heart"
 
-    @field_validator("vision_api_key", mode="before")
+    @field_validator("vision_api_key", "portkey_api_key", mode="before")
     @classmethod
     def strip_vision_api_key(cls, v: object) -> object:
         if isinstance(v, str):

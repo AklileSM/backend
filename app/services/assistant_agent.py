@@ -89,6 +89,12 @@ _CAPTURE_PARAM = {
     "type": "array", "items": {"type": "string"},
     "description": "image (360° image), pointcloud, both, or another payload's output id from the facts.",
 }
+# Plain words only: an earlier description with quoted examples made gemma4:26b return empty replies
+# to some one-sentence schedules (scripts/assistant_live_eval.py, 2026-12-09).
+_SAFETY_PARAM = {
+    "type": "boolean",
+    "description": "true to turn on the PPE safety check, false to leave it off. Only if the user mentioned it.",
+}
 SCHEDULE_TOOLS = [
     _tool("set_fields",
           "Set or change fields of the schedule being drafted. Pass only the fields the user gave or changed. "
@@ -105,6 +111,7 @@ SCHEDULE_TOOLS = [
                            "description": "English day names, e.g. [\"Monday\", \"Friday\"]."},
               "capture": {**_CAPTURE_PARAM, "description": "What to capture at each stop: image, pointcloud, both, "
                                                            "or another payload's output id from the facts."},
+              "safety_check": _SAFETY_PARAM,
           }),
     _tool("propose_schedule",
           "When every field of the draft is filled: read the finished schedule back to the user and ask to create it."),
@@ -121,11 +128,13 @@ ROBOT_TOOLS = [
           "about connecting the robot, and refuses when the robot is busy.",
           {"waypoints": {"type": "array", "items": {"type": "string"},
                          "description": "Waypoint names in visiting order, as listed in the facts."},
-           "capture": {**_CAPTURE_PARAM, "description": "Only if the user said what to capture."}},
+           "capture": {**_CAPTURE_PARAM, "description": "Only if the user said what to capture."},
+           "safety_check": _SAFETY_PARAM},
           ["waypoints"]),
     _tool("manage_schedule",
-          "Delete, pause, resume or run now a saved schedule. Deleting is confirmed with the user by the app.",
-          {"action": {"type": "string", "enum": ["delete", "pause", "resume", "run_now"]},
+          "Delete, pause, resume or run now a saved schedule, or turn its PPE safety check on or off "
+          "(safety_on / safety_off). Deleting is confirmed with the user by the app.",
+          {"action": {"type": "string", "enum": ["delete", "pause", "resume", "run_now", "safety_on", "safety_off"]},
            "schedule": {"type": "string", "description": "The schedule's name, as listed in the facts."}},
           ["action", "schedule"]),
     _tool("connect_robot", "Connect the robot (bring it online)."),
@@ -152,7 +161,8 @@ SCHEDULE_RULES = """Creating a schedule (a name, waypoints visited in order, a t
 - When nothing is missing, call propose_schedule. Don't describe the schedule yourself.
 - After the proposal, if the user agrees, call create_schedule (enable false only if they want it kept off). If they change something, call set_fields instead.
 - If they ask for a new or different schedule while one is being drafted, call set_fields with start_over true (plus anything they gave for the new one).
-- If they no longer want the schedule, call discard_draft."""
+- If they no longer want the schedule, call discard_draft.
+- The PPE safety check (hard hats and hi-vis on the 360° images) is optional: pass safety_check in set_fields only when the user mentions it, and never ask about it."""
 
 CAPTURE_WORDS = """Capture words: "photo", "picture", "360" and "image" mean image; "scan", "3D", "lidar" and "point cloud" mean pointcloud; "both" or "everything" means both. Data from the robot's other payloads (a thermal image, say) is passed as that output's id from the facts; never swap it for a photo. When the facts say a payload setting is still missing, ask for it in the facts' words."""
 
@@ -174,6 +184,7 @@ PROMPT_ALL = """You are SiteScope's assistant, a friendly, helpful assistant for
 You also control the site robot through tools. Mention the robot only when it's relevant.
 - To send the robot somewhere now, call start_trip. Pass capture only if the user said what to capture.
 - To delete, pause, resume or run a saved schedule now, call manage_schedule with its name from the facts.
+- The PPE safety check (hard hats and hi-vis on the 360° images) can be on for a trip or a schedule: pass safety_check to start_trip or set_fields only when the user mentions it. To switch it for a saved schedule, call manage_schedule with safety_on or safety_off.
 - "Every Monday", "each day" or "daily" means a schedule, not a trip.
 - The only thing you can create is a schedule, so "create X" or "make X" names a new schedule: for "make a morning check", call set_fields with name "Morning check" straight away and don't ask for a name. Use anything the user said just before it (a waypoint, a time) in the schedule too.
 - connect_robot, disconnect_robot, stop_robot and open_tab do what they say. open_tab shows a tab of the Robot missions page: Route, Schedules, Progress, Live map or History.
@@ -306,6 +317,7 @@ def _draft_view(ctx: ra._Context, draft: dict[str, Any]) -> dict[str, Any]:
         "weekdays": [ra.WEEKDAY_NAMES[day] for day in draft.get("weekdays") or []],
         "capture": draft.get("capture") or [],
         "payload_settings": _settings_view(draft) or None,
+        "safety_check": draft.get("safety_check") is True,
     }
 
 
@@ -513,6 +525,11 @@ def set_fields(ctx: ra._Context, draft: dict[str, Any], args: dict[str, Any],
         problems += found
         if value is not None and not found:
             draft[key] = value
+    # optional, never asked for: the PPE safety check (only when the user mentioned it)
+    if isinstance(args.get("safety_check"), bool):
+        draft["safety_check"] = args["safety_check"]
+    if draft.get("safety_check") is True and draft.get("capture") and "image" not in draft["capture"]:
+        problems.append(f"{ra.SAFETY_NEEDS_IMAGE}: ask whether to add image capture or leave the safety check off.")
     draft = _fill_settings(ctx, draft, said, None)
     missing = _missing(draft)
     result = {"draft": _draft_view(ctx, draft), "missing": missing, "problems": problems}
@@ -524,14 +541,16 @@ def set_fields(ctx: ra._Context, draft: dict[str, Any], args: dict[str, Any],
 def summary(ctx: ra._Context, draft: dict[str, Any]) -> str:
     route = ra._join(ctx.names(draft["waypoints"]))
     settings = _settings_view(draft)
+    safety = ", with the safety check" if draft.get("safety_check") is True and "image" in draft["capture"] else ""
     return (f'"{draft["name"]}": {route}, {ra.describe_when(draft["time"], draft["weekdays"])}, '
             f"capturing {ra.describe_schedule_capture(draft['capture'])}"
-            + (f" ({settings})" if settings else ""))
+            + (f" ({settings})" if settings else "") + safety)
 
 
 def create(ctx: ra._Context, draft: dict[str, Any], enable: bool) -> ra.AssistantResult:
     capture = draft["capture"]
     robot_meta, capture_mode, defaults_note = ra._robot_meta_for(capture, draft.get("payload_settings"))
+    robot_meta, safety_note = ra.safety_meta(draft, capture, robot_meta)
     schedule = create_robot_mission_schedule(
         RobotMissionScheduleCreateRequest(
             name=draft["name"],
@@ -553,6 +572,9 @@ def create(ctx: ra._Context, draft: dict[str, Any], enable: bool) -> ra.Assistan
     reply = (f'Created "{schedule.name}" and switched it on. It runs {when}.' if enable
              else f'Created "{schedule.name}". It\'s switched off for now; you can turn it on from the Schedules tab.')
     reply += defaults_note
+    if robot_meta.get("safety_check"):
+        reply += " Its 360° photos will get the safety check."
+    reply += safety_note
     if not ctx.voice:
         reply += f" {ra.DEFAULT_FIELDS_NOTE}"
     return ra.AssistantResult(reply=reply, state=None, action={"type": "schedule_created", "schedule_id": schedule.id})
@@ -584,6 +606,8 @@ def _start_trip(ctx: ra._Context, args: dict[str, Any], said: str = "") -> ra.As
         return {"problems": problems}
     trip = {"intent": "go_to", "waypoints": [{"query": n, "id": i} for n, i in zip(ctx.names(ids), ids)],
             "capture": capture or []}
+    if isinstance(args.get("safety_check"), bool):
+        trip["safety_check"] = args["safety_check"]
     return ra._advance(ctx, trip)
 
 
@@ -600,9 +624,10 @@ def _schedule_named(ctx: ra._Context, name: str):
 
 
 def _manage(ctx: ra._Context, args: dict[str, Any]) -> ra.AssistantResult | dict[str, Any]:
-    action = {"delete": "delete", "pause": "pause", "resume": "resume", "run_now": "run"}.get(str(args.get("action")))
+    action = {"delete": "delete", "pause": "pause", "resume": "resume", "run_now": "run",
+              "safety_on": "safety_on", "safety_off": "safety_off"}.get(str(args.get("action")))
     if action is None:
-        return {"error": "action must be delete, pause, resume or run_now."}
+        return {"error": "action must be delete, pause, resume, run_now, safety_on or safety_off."}
     name = str(args.get("schedule") or "")
     schedule = _schedule_named(ctx, name)
     if schedule is None:
@@ -616,7 +641,8 @@ def _manage(ctx: ra._Context, args: dict[str, Any]) -> ra.AssistantResult | dict
 
 def _schedule_line(schedule) -> str:
     when = ra.describe_when(schedule.local_time, list(schedule.weekdays_json or []))
-    return f"{schedule.name} ({when}, {'on' if schedule.enabled else 'paused'})"
+    safety = ", safety check on" if (schedule.robot_meta_json or {}).get("safety_check") is True else ""
+    return f"{schedule.name} ({when}, {'on' if schedule.enabled else 'paused'}{safety})"
 
 
 _FILES_ASKED_RE = re.compile(r"\b(files?|captures?|captured|uploads?|uploaded|photos?|pictures?|images?|"

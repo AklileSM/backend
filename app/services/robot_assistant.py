@@ -45,7 +45,7 @@ from app.models import (
 )
 from app.services import assistant_files
 from app.services.payload_catalog import payload_catalog
-from app.services.robot_capabilities import SUPPORTED_OUTPUTS, capture_capabilities
+from app.services.robot_capabilities import SUPPORTED_OUTPUTS, capture_capabilities, requested_outputs
 from app.schemas import (
     RobotCommandCreateRequest,
     RobotMissionCreateRequest,
@@ -436,6 +436,59 @@ _FILLER_RE = re.compile(
     re.I,
 )
 _ORDINALS = {"first": 0, "second": 1, "third": 2}
+
+
+# The PPE safety check on a trip or schedule (BPMN 11, robot_meta.safety_check). Only "safety check",
+# "PPE" or "check for hard hats / hi-vis" switch it on; a bare "safety" can be a name ("safety walk").
+_SAFETY_WORDS = r"(?:safety|ppe)(?:[- ]?(?:checks?|inspections?|scans?))?"
+_SAFETY_ON_RE = re.compile(
+    r"\b(?:safety|ppe)[- ]?(?:checks?|inspections?|scans?)\b|\bppe\b"
+    r"|\bcheck(?:ing)?\s+(?:for\s+|the\s+)?(?:hard ?hats?|hi-?vis|vests?)\b",
+    re.I,
+)
+_SAFETY_OFF_RE = re.compile(
+    rf"\b(?:without|no|skip|don'?t|do not|disable|turn off|switch off|stop)\b(?:\s+\w+){{0,3}}?\s+{_SAFETY_WORDS}\b"
+    rf"|\b{_SAFETY_WORDS}\s+(?:off|disabled)\b",
+    re.I,
+)
+# Switching it on a saved schedule takes a clear verb: "does Morning round have a safety check?" or
+# "run Morning round now with the safety check" never changes the switch.
+_SAFETY_TURN_ON_RE = re.compile(
+    rf"\b(?:turn|switch|put)\s+on\b.{{0,40}}\b{_SAFETY_WORDS}\b|\b(?:enable|activate|add)\b.{{0,30}}\b{_SAFETY_WORDS}\b"
+    rf"|\b(?:turn|switch)\b.{{0,40}}\b{_SAFETY_WORDS}\b.{{0,30}}\bon\b|\b{_SAFETY_WORDS}\s+on\b",
+    re.I,
+)
+_SAFETY_TURN_OFF_RE = re.compile(
+    rf"\b(?:turn|switch)\s+off\b.{{0,40}}\b{_SAFETY_WORDS}\b"
+    rf"|\b(?:disable|deactivate|remove|drop|stop)\b.{{0,30}}\b{_SAFETY_WORDS}\b"
+    rf"|\b(?:turn|switch)\b.{{0,40}}\b{_SAFETY_WORDS}\b.{{0,30}}\boff\b|\b{_SAFETY_WORDS}\s+off\b",
+    re.I,
+)
+SAFETY_NEEDS_IMAGE = "The safety check needs 360° photos"
+
+
+def detect_safety(text: str) -> bool | None:
+    """True when the user asked for the PPE safety check, False when they said without it, None
+    when they didn't mention it (then nothing changes: it stays off on a new trip or schedule)."""
+    if _SAFETY_OFF_RE.search(text):
+        return False
+    if _SAFETY_ON_RE.search(text):
+        return True
+    return None
+
+
+def safety_meta(
+    state: dict[str, Any], capture: list[str], robot_meta: dict[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """The order's robot_meta with the safety switch added, plus a note for the reply. The switch is only sent when
+    the user asked for it and 360° photos are captured (the server refuses it otherwise)."""
+    meta = dict(robot_meta)
+    if state.get("safety_check") is not True:
+        return meta, ""
+    if "image" not in capture:
+        return meta, f" {SAFETY_NEEDS_IMAGE}, so it's off for this one."
+    meta["safety_check"] = True
+    return meta, ""
 
 
 def detect_capture(text: str, *, allow_both: bool = False) -> list[str]:
@@ -1619,6 +1672,7 @@ def _start_mission(ctx: _Context, state: dict[str, Any]) -> AssistantResult:
     point_ids = [entry["id"] for entry in state["waypoints"]]
     capture = state["capture"]
     robot_meta, capture_mode, defaults_note = _robot_meta_for(capture, state.get("payload_settings"))
+    robot_meta, safety_note = safety_meta(state, capture, robot_meta)
     mission = create_robot_mission(
         RobotMissionCreateRequest(
             robot_id=ctx.robot_id,
@@ -1637,9 +1691,11 @@ def _start_mission(ctx: _Context, state: dict[str, Any]) -> AssistantResult:
         reply = f"Going to {names[0]} and capturing {describe_capture(capture)}."
     else:
         reply = f"Going to {', then '.join(names)}, capturing {describe_capture(capture)} at each stop."
+    if robot_meta.get("safety_check"):
+        reply = reply[:-1] + ", with the safety check."
     heard = state.get("settings_heard") or []
     heard_note = f" Using {_join(heard)}, as you asked." if heard else ""
-    return _done(reply + heard_note + defaults_note, {"type": "mission_started", "mission_id": mission.id})
+    return _done(reply + safety_note + heard_note + defaults_note, {"type": "mission_started", "mission_id": mission.id})
 
 
 def _advance_go_to(ctx: _Context, state: dict[str, Any], prefix: str = "") -> AssistantResult:
@@ -1692,6 +1748,7 @@ def _create_schedule(ctx: _Context, state: dict[str, Any]) -> AssistantResult:
     point_ids = [entry["id"] for entry in state["waypoints"]]
     capture = state["capture"]
     robot_meta, capture_mode, defaults_note = _robot_meta_for(capture, state.get("payload_settings"))
+    robot_meta, safety_note = safety_meta(state, capture, robot_meta)
     schedule = create_robot_mission_schedule(
         RobotMissionScheduleCreateRequest(
             name=state["name"],
@@ -1714,8 +1771,9 @@ def _create_schedule(ctx: _Context, state: dict[str, Any]) -> AssistantResult:
     heard_note = f" Using {_join(heard)}, as you asked." if heard else ""
     summary = (
         f'Created "{schedule.name}": {route}, {describe_when(state["time"], state["weekdays"])}, '
-        f"capturing {describe_schedule_capture(capture)}."
-        f"{heard_note}{defaults_note} {DEFAULT_FIELDS_NOTE} "
+        f"capturing {describe_schedule_capture(capture)}"
+        f"{', with the safety check' if robot_meta.get('safety_check') else ''}."
+        f"{safety_note}{heard_note}{defaults_note} {DEFAULT_FIELDS_NOTE} "
     )
     question = "Do you want me to enable this schedule?"
     return AssistantResult(
@@ -1871,6 +1929,11 @@ def _merge_details(ctx: _Context, state: dict[str, Any], text: str, *, fill_only
     capture = detect_capture(plain) if skip != "capture" else []
     if capture:
         apply_set("capture", capture)
+    # an answer to "What should I call it?" is a name, even "PPE check"
+    safety = None if skip == "name" else detect_safety(
+        _without_names(plain, [state["name"]]) if state.get("name") else plain)
+    if safety is not None:
+        state["safety_check"] = safety
     if is_schedule:
         reading = read_time(plain, None) if skip != "time" else TimeReading()
         if (reading.value or reading.candidates) and not (fill_only and (state.get("time") or state.get("time_candidates"))):
@@ -1997,8 +2060,11 @@ def _start_intent(ctx: _Context, text: str, parsed: _LazyParse) -> AssistantResu
     if named and len(named) >= len(waypoints):
         waypoints = [{"query": point.name, "id": point.id} for point in named]
     capture_text = _without_names(text, [entry["query"] for entry in waypoints] + [p.name for p in ctx.points])
+    safety = detect_safety(capture_text)
     if intent == "go_to":
         state = {"intent": "go_to", "waypoints": waypoints, "capture": detect_capture(capture_text)}
+        if safety is not None:
+            state["safety_check"] = safety
         return _advance(ctx, state)
     if intent == "create_schedule":
         name = _said_name(text) or parsed.get("name")
@@ -2008,6 +2074,10 @@ def _start_intent(ctx: _Context, text: str, parsed: _LazyParse) -> AssistantResu
             "waypoints": waypoints,
             "capture": detect_capture(capture_text),
         }
+        if state["name"]:   # "a schedule called PPE round" names it; it doesn't ask for the check
+            safety = detect_safety(_without_names(capture_text, [state["name"]]))
+        if safety is not None:
+            state["safety_check"] = safety
         reading = read_time(capture_text, None)
         if reading.value is None and not reading.candidates:
             reading = read_time(capture_text, parsed.get("time"))
@@ -2523,6 +2593,9 @@ def _open_and_offer(tabs: list[str]) -> AssistantResult:
 
 # --- F. managing schedules ------------------------------------------------------------------------
 _MANAGE_VERBS = [
+    # first: "turn off the safety check on Morning round" is about the check, not pausing the schedule
+    ("safety_off", _SAFETY_TURN_OFF_RE),
+    ("safety_on", _SAFETY_TURN_ON_RE),
     ("delete", re.compile(r"\b(deleted?|remove|erase|get rid of|trash|cancel)\b", re.I)),
     ("pause", re.compile(r"\b(pause|disable|deactivate|suspend|stop)\b|\b(turn|switch)\b.{0,40}\boff\b", re.I)),
     ("resume", re.compile(r"\b(resume|enable|re-?enable|activate|unpause|restart)\b|\b(turn|switch)\b.{0,40}\bon\b", re.I)),
@@ -2611,8 +2684,13 @@ def _schedule_request(ctx: _Context, state: dict[str, Any] | None, text: str):
     )
     if not about_schedule or _SCHEDULE_REQUEST_RE.search(text) and not re.search(r"\b(delete|remove|pause|resume|run|disable|enable)\b", text, re.I):
         return None
+    # a schedule's own name ("PPE round") is not a request to switch its safety check
+    without_names = _without_names(text, [s.name for s in _schedules(ctx)])
+    question = bool(_QUESTION_RE.search(text))
     for action, pattern in _MANAGE_VERBS:
-        if pattern.search(text):
+        if action.startswith("safety_") and question:
+            continue   # "does it have a safety check?" asks, it doesn't switch
+        if pattern.search(without_names if action.startswith("safety_") else text):
             if action == "run" and not re.search(r"\b(now|right away|immediately|once)\b|\brun (it|that|the)\b", text, re.I):
                 continue
             # "create a schedule ... and run it on Monday": days say when it runs, not "run it now".
@@ -2652,6 +2730,8 @@ def _manage_schedule(ctx: _Context, state: dict[str, Any] | None, action: str, t
         reply = (f'Turned on "{name}". It runs {describe_when(target.local_time, list(target.weekdays_json or []))}.'
                  if enable else f'Paused "{name}". It won\'t run until you resume it.')
         return _done(reply, {"type": "schedule_updated", "schedule_id": target.id})
+    if action in ("safety_on", "safety_off"):
+        return _switch_schedule_safety(ctx, target, action == "safety_on")
     if action == "run":
         if _active_mission(ctx) is not None:
             return _done("The robot is busy with another capture. Say stop to cancel it first.")
@@ -2659,6 +2739,28 @@ def _manage_schedule(ctx: _Context, state: dict[str, Any] | None, action: str, t
         route = " → ".join(step.waypoint_name for step in sorted(mission.steps, key=lambda step: step.sequence_index))
         return _done(f'Running "{name}" now: {route}.', {"type": "mission_started", "mission_id": mission.id})
     return _done(CAPABILITIES)
+
+
+def _switch_schedule_safety(ctx: _Context, target, on: bool) -> AssistantResult:
+    """Turn the PPE safety check of a saved schedule on or off. robot_meta is replaced as a whole on
+    update, so the schedule's other settings are sent back unchanged."""
+    name = target.name
+    meta = dict(target.robot_meta_json or {})
+    if bool(meta.get("safety_check")) == on:
+        return _done(f'The safety check on "{name}" is already {"on" if on else "off"}.')
+    if on and "image" not in requested_outputs(meta, target.capture_mode):
+        return _done(f'"{name}" doesn\'t capture 360° photos. {SAFETY_NEEDS_IMAGE}: add photos to it on the '
+                     "Schedules tab first.")
+    try:
+        update_robot_mission_schedule(
+            target.id, RobotMissionScheduleUpdateRequest(robot_meta={**meta, "safety_check": on}),
+            current_user=ctx.user, db=ctx.db,
+        )
+    except HTTPException as exc:
+        return _done(f'I couldn\'t change "{name}": {exc.detail}')
+    reply = (f'Turned on the safety check for "{name}". Its 360° photos will be checked for hard hats and hi-vis.'
+             if on else f'Turned off the safety check for "{name}".')
+    return _done(reply, {"type": "schedule_updated", "schedule_id": target.id})
 
 
 def _connect(ctx: _Context) -> AssistantResult:

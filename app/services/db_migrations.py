@@ -657,3 +657,55 @@ def ensure_robot_mission_steps_capture_id(engine: Engine) -> None:
             "REFERENCES captures(id) ON DELETE SET NULL"
         ))
     logger.info("Added robot_mission_steps.capture_id column")
+
+
+def ensure_safety_findings_review_carried_from(engine: Engine) -> None:
+    """Add safety_findings.review_carried_from (reviews kept when a check is run again)."""
+    inspector = inspect(engine)
+    if not inspector.has_table("safety_findings"):
+        return
+    cols = {c["name"] for c in inspector.get_columns("safety_findings")}
+    if "review_carried_from" in cols:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE safety_findings ADD COLUMN review_carried_from VARCHAR(36)"))
+    logger.info("Added safety_findings.review_carried_from column")
+
+
+def ensure_safety_findings_review_reason(engine: Engine) -> None:
+    """Add safety_findings.review_reason (why a reviewer says the AI was wrong)."""
+    inspector = inspect(engine)
+    if not inspector.has_table("safety_findings"):
+        return
+    cols = {c["name"] for c in inspector.get_columns("safety_findings")}
+    if "review_reason" in cols:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE safety_findings ADD COLUMN review_reason VARCHAR(30)"))
+    logger.info("Added safety_findings.review_reason column")
+
+
+def ensure_safety_findings_second_opinion(engine: Engine) -> None:
+    """Add safety_findings.second_opinion_json (the cloud master's opinion, services/safety_master.py)."""
+    inspector = inspect(engine)
+    if not inspector.has_table("safety_findings"):
+        return
+    cols = {c["name"] for c in inspector.get_columns("safety_findings")}
+    if "second_opinion_json" in cols:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE safety_findings ADD COLUMN second_opinion_json JSON"))
+    logger.info("Added safety_findings.second_opinion_json column")
+
+
+def ensure_safety_findings_activity(engine: Engine) -> None:
+    """Add safety_findings.activity (what the AI says the person is doing, from the rulebook's activities)."""
+    inspector = inspect(engine)
+    if not inspector.has_table("safety_findings"):
+        return
+    cols = {c["name"] for c in inspector.get_columns("safety_findings")}
+    if "activity" in cols:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE safety_findings ADD COLUMN activity VARCHAR(80)"))
+    logger.info("Added safety_findings.activity column")

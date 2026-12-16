@@ -598,6 +598,27 @@ def _known_capture_id(mission: RobotMission, capture_id: object) -> str | None:
     return capture.id
 
 
+_SWITCH_ON = {"true", "1", "yes", "on"}
+
+
+def _with_safety_switch(robot_meta: dict | None, capture_mode: str | None) -> dict:
+    """Normalise robot_meta.safety_check (the PPE safety check on this trip or schedule) to a
+    strict bool, and refuse it when nothing captures the 360° image the check runs on.
+    The upload hook (api/safety.py) runs the check only when the value is exactly True."""
+    meta = dict(robot_meta or {})
+    if "safety_check" not in meta:
+        return meta
+    value = meta["safety_check"]
+    on = value is True or (isinstance(value, str) and value.strip().lower() in _SWITCH_ON) or value == 1
+    meta["safety_check"] = bool(on)
+    if on and "image" not in requested_outputs(meta, capture_mode):
+        raise HTTPException(
+            status_code=422,
+            detail="The safety check needs the 360° image: turn on 360° image capture or turn the safety check off.",
+        )
+    return meta
+
+
 def _apply_step_results(mission: RobotMission, result: dict | None) -> None:
     if not isinstance(result, dict):
         return
@@ -874,7 +895,8 @@ def create_robot_mission_schedule(
         capture_point_ids=payload.capture_point_ids,
         timezone_name=payload.timezone,
     )
-    checked_meta = _require_capture_available(db, robot.id, payload.robot_meta, payload.capture_mode)
+    robot_meta = _with_safety_switch(
+        _require_capture_available(db, robot.id, payload.robot_meta, payload.capture_mode), payload.capture_mode)
 
     now = utc_now()
     schedule = RobotMissionSchedule(
@@ -890,7 +912,7 @@ def create_robot_mission_schedule(
         capture_point_ids_json=list(payload.capture_point_ids),
         capture_mode=payload.capture_mode,
         retry_policy_json=dict(payload.retry_policy),
-        robot_meta_json=checked_meta,
+        robot_meta_json=robot_meta,
         busy_policy=payload.busy_policy,
         auto_connect=payload.auto_connect,
         max_lateness_minutes=payload.max_lateness_minutes,
@@ -982,14 +1004,19 @@ def update_robot_mission_schedule(
     )
     # Only a change to what is captured is checked: renaming a schedule while the LiDAR is
     # unplugged must still work.
-    checked_meta = None
+    new_robot_meta = None
     if payload.capture_mode is not None or payload.robot_meta is not None:
-        checked_meta = _require_capture_available(
+        incoming = dict(payload.robot_meta) if payload.robot_meta is not None else dict(schedule.robot_meta_json or {})
+        # robot_meta is replaced as a whole: a client that doesn't know the safety switch keeps it.
+        if "safety_check" not in incoming and "safety_check" in (schedule.robot_meta_json or {}):
+            incoming["safety_check"] = schedule.robot_meta_json["safety_check"]
+        new_robot_meta = _require_capture_available(
             db,
             schedule.robot_user_id,
-            payload.robot_meta if payload.robot_meta is not None else schedule.robot_meta_json,
+            incoming,
             payload.capture_mode or schedule.capture_mode,
         )
+        new_robot_meta = _with_safety_switch(new_robot_meta, payload.capture_mode or schedule.capture_mode)
 
     if payload.name is not None:
         schedule.name = payload.name.strip()
@@ -1006,7 +1033,7 @@ def update_robot_mission_schedule(
     if payload.retry_policy is not None:
         schedule.retry_policy_json = dict(payload.retry_policy)
     if payload.robot_meta is not None:
-        schedule.robot_meta_json = checked_meta
+        schedule.robot_meta_json = new_robot_meta
     if payload.busy_policy is not None:
         schedule.busy_policy = payload.busy_policy
     if payload.auto_connect is not None:
@@ -1176,7 +1203,8 @@ def create_robot_mission(
         project=project,
         db=db,
     )
-    robot_meta = _require_capture_available(db, robot.id, robot_meta, payload.capture_mode)
+    robot_meta = _with_safety_switch(
+        _require_capture_available(db, robot.id, robot_meta, payload.capture_mode), payload.capture_mode)
 
     mission = RobotMission(
         robot_user_id=robot.id,

@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from app.api import admin, ai, annotations, auth, captures, feedback, files, media, payload_setup, projects, reports, robot_assistant, robot_missions, robot_pairings, rooms, upload
+from app.api import admin, ai, annotations, auth, captures, feedback, files, media, payload_setup, projects, reports, robot_assistant, robot_missions, robot_pairings, rooms, safety, safety_dashboard, upload
 from app.api.upload import cleanup_stale_uploads
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine
@@ -29,6 +29,10 @@ from app.services.db_migrations import (
     ensure_rooms_fields,
     ensure_rooms_project_name_unique,
     ensure_rooms_slug_scoped_to_project,
+    ensure_safety_findings_review_carried_from,
+    ensure_safety_findings_review_reason,
+    ensure_safety_findings_activity,
+    ensure_safety_findings_second_opinion,
     ensure_annotations_extensions,
     ensure_project_activity_table,
     ensure_search_trigram_indexes,
@@ -84,6 +88,12 @@ async def lifespan(_: FastAPI):
     ensure_project_activity_table(engine)
     ensure_file_assets_payload_columns(engine)
     ensure_robot_mission_steps_capture_id(engine)
+    ensure_safety_findings_review_carried_from(engine)
+    ensure_safety_findings_review_reason(engine)
+    ensure_safety_findings_second_opinion(engine)
+    ensure_safety_findings_activity(engine)
+    from app.api.safety import resume_interrupted_checks
+    resume_interrupted_checks()
     ensure_search_trigram_indexes(engine)
     with SessionLocal() as db:
         db.execute(text("SELECT 1"))
@@ -154,5 +164,7 @@ app.include_router(captures.router, prefix="/api", tags=["Captures and measureme
 app.include_router(ai.router, prefix="/api/ai", tags=["AI"])
 app.include_router(reports.router, prefix="/api/reports", tags=["Reports"])
 app.include_router(annotations.router, prefix="/api/annotations", tags=["Annotations"])
+app.include_router(safety.router, prefix="/api/safety", tags=["Safety check"])
+app.include_router(safety_dashboard.router, prefix="/api/safety", tags=["Safety check"])
 app.include_router(media.router, prefix="/api/media", tags=["Media"])
 app.include_router(feedback.router, prefix="/api/feedback", tags=["Feedback"])

@@ -232,6 +232,9 @@ async def _store_upload(
 
         if site_photo:
             background_tasks.add_task(generate_and_cache_ai_description, asset.id)
+            if thumbnail_object_name:   # raw holds the image bytes read for the thumbnail
+                from app.api.safety import start_check_for_upload
+                start_check_for_upload(db, asset, raw, current_user)
 
         _log_upload_activity(
             db, room=room, asset=asset, current_user=current_user, source=activity_source

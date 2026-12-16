@@ -817,3 +817,123 @@ class MeasurementThreshold(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
+
+
+class SafetyCheck(Base):
+    """One run of the AI PPE safety check on a 360° panorama (services/safety_check.py).
+
+    status: running | done | failed. views_unchecked_json lists the flat views the model
+    gave no usable answer for; while it is non-empty the panorama is never reported as clear.
+    rules_json is a copy of the project rulebook used for this run.
+    """
+
+    __tablename__ = "safety_checks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    file_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("file_assets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    rules_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    views_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    views_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    views_unchecked_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    started_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    findings: Mapped[list["SafetyFinding"]] = relationship(
+        back_populates="check", cascade="all, delete-orphan", order_by="SafetyFinding.position"
+    )
+
+
+class SafetyFinding(Base):
+    """A person or hazard the safety check found, with the AI's call and the human review.
+
+    ai_status: suspected | uncertain | compliant | dismissed_by_ai | hazard (what the AI said).
+    review_status: open | confirmed | dismissed (what a person decided); NULL for compliant.
+    lon/lat: viewer heading/elevation in degrees (0,0 = panorama centre); outline_json is the
+    box edge as [[lon, lat], ...]. Confirming creates a "safety" pin annotation (annotation_id).
+    review_carried_from: the earlier run's finding whose review was carried over to this one
+    when the check was run again on the same panorama (api/safety.py, _carry_over_reviews).
+    """
+
+    __tablename__ = "safety_findings"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    check_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("safety_checks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    file_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    ai_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    hard_hat: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    vest: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    hazard_type: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lon: Mapped[float] = mapped_column(Float, nullable=False)
+    lat: Mapped[float] = mapped_column(Float, nullable=False)
+    size_deg: Mapped[float] = mapped_column(Float, nullable=False)
+    outline_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    view_label: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    evidence_bucket_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    evidence_object_name: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    review_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_by_username: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    review_carried_from: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # Why the AI was wrong, when a reviewer says so: not_a_person | wrong_hard_hat | wrong_vest |
+    # duplicate | other. ai_status "missed_by_ai" rows are people a reviewer marked as missed.
+    review_reason: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    # The cloud second opinion (services/safety_master.py) when this person was sent to it: model,
+    # why it was sent (flagged / uncertain / spot_check), its answers, the local judge's result and the
+    # verdict (agrees / disagrees / caught_miss / says_violation / says_ok / unclear / no_answer).
+    second_opinion_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # What the AI says the person is doing, from the project rulebook's activity list (None when the
+    # rulebook lists no activities, or the AI could not tell). An activity can only add PPE rules.
+    activity: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    annotation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("annotations.id", ondelete="SET NULL"), nullable=True
+    )
+
+    check: Mapped[SafetyCheck] = relationship(back_populates="findings")
+
+
+class ProjectSafetyRules(Base):
+    """Per-project safety rulebook for the AI check: {"hard_hat", "vest", "show_hazards",
+    "coloured_coveralls", "activities": [{"id", "name", "description", "hard_hat", "vest"}]}."""
+
+    __tablename__ = "project_safety_rules"
+
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True
+    )
+    rules_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class SafetyActivityExample(Base):
+    """An example picture of one rulebook activity (BPMN 11 "Define safety rules ... example images"),
+    shown to the people who keep the rulebook and review findings. Not sent to any AI model."""
+
+    __tablename__ = "safety_activity_examples"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    activity_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    bucket_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    object_name: Mapped[str] = mapped_column(String(500), nullable=False)
+    uploaded_by_username: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
