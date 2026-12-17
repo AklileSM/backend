@@ -479,6 +479,100 @@ class AllModeTests(ScheduleAgentTests):
                                         {"role": "assistant", "text": self.result.reply}])[-8:]
         return self.result.reply
 
+    # Misheard days: live, "add Fright" was answered "I've added Friday" with nothing saved, and "yes"
+    # to "Did you mean Friday?" never added it.
+    def draft_days(self, *days: str, **more) -> None:
+        self.state = None
+        self.say("create a schedule called sketch on those days: " + " ".join(days),
+                 tool("set_fields", name="sketch", weekdays=list(days), **more), text("What time?"))
+
+    def days(self) -> list[int]:
+        return self.state["draft"]["weekdays"]
+
+    def test_a_misheard_day_is_asked_about_and_yes_saves_it(self) -> None:
+        for said, meant, after in (("add Fright", "Friday", [0, 1, 4]), ("and add Fright too", "Friday", [0, 1, 4]),
+                                   ("remove Tuesdy", None, [0]), ("remove Tuesque", "Tuesday", [0])):
+            with self.subTest(said=said):
+                self.draft_days("Monday", "Tuesday")
+                if meant is None:  # close enough to read: no question
+                    self.say(said, tool("set_fields", weekdays=["Monday"]), text("What time?"))
+                else:
+                    self.assertEqual(self.say(said), f"Did you mean {meant}?")
+                    self.assertEqual(self.days(), [0, 1])
+                    self.assertRegex(self.say("yes"), r"^Got it, on Monday.*\?$")
+                self.assertEqual(self.days(), after)
+
+    def test_no_leaves_the_days_alone(self) -> None:
+        self.draft_days("Monday", "Tuesday")
+        self.say("add Fright")
+        self.say("no", text("What would you like to add?"))
+        self.say("yes", text("What should I add?"))  # too late to mean Friday
+        self.assertEqual(self.days(), [0, 1])
+
+    def test_words_that_are_not_days_go_to_the_model(self) -> None:
+        for said in ("add kitchen", "add kitchens", "add sunroom", "add monitoring", "add the lobby", "remove Friar",
+                     "what is Fright?", "image"):
+            with self.subTest(said=said):
+                self.draft_days("Monday", "Tuesday")
+                self.assertEqual(self.say(said, text("Which one?")), "Which one?")
+
+    def test_a_day_the_model_asks_about_is_saved_on_yes(self) -> None:
+        for said, question, after in (("put Frydee in", "I didn't catch that. Did you mean Friday?", [0, 1]),
+                                      ("add frrr", "Did you mean Friday?", [0, 1, 4]),
+                                      ("hmm the last one", "Should I remove Tuesday?", [0]),
+                                      ("add frrr", "Did you mean Friday or Saturday?", [0, 1])):
+            with self.subTest(said=said, question=question):
+                self.draft_days("Monday", "Tuesday")
+                self.say(said, text(question))
+                self.say("yes", text("What time?"))
+                self.assertEqual(self.days(), after)
+
+    def test_instead_or_too_is_left_to_the_model(self) -> None:
+        self.draft_days("Monday")
+        self.say("change it to frrr", text("Did you mean Friday?"))
+        self.say("yes", tool("set_fields", weekdays=["Friday"]), text("What time?"))
+        self.assertEqual(self.days(), [4])
+
+    def test_claimed_days_that_are_not_saved(self) -> None:
+        for claim in ("I've added Friday to the schedule. What time?", "I've already added Friday. What time?",
+                      "I've updated the schedule to run on Fridays.", "Friday has been added.",
+                      "Got it, on Monday, Tuesday and Friday. What time?"):
+            with self.subTest(claim=claim):
+                self.draft_days("Monday", "Tuesday")
+                self.assertEqual(self.say("add frrr", text(claim)), "Did you mean Friday?")
+                self.assertEqual(self.days(), [0, 1])
+                self.say("yes")
+                self.assertEqual(self.days(), [0, 1, 4])
+        # Said clearly but not saved by the model: the words decide.
+        self.draft_days("Monday", "Tuesday")
+        self.assertRegex(self.say("add Friday", text("I've already added Friday.")), "^Got it, on Monday, Tuesday and Friday. ")
+        self.assertEqual(self.days(), [0, 1, 4])
+
+    def test_true_statements_about_days_stay(self) -> None:
+        for reply in ("I've already added Monday. What time?", "Sure, there's another schedule on Friday. What time?",
+                      "It can also run on Friday if you like. What time?"):
+            with self.subTest(reply=reply):
+                self.draft_days("Monday", "Tuesday")
+                self.assertEqual(self.say("hmm", text(reply)), reply)
+
+    def test_other_claimed_edits_get_one_more_try(self) -> None:
+        self.draft_days("Monday")
+        reply = self.say("add the lobby", text("I've added the lobby. What time?"),
+                         tool("set_fields", waypoints=["lobby"]), text("What time?"))
+        self.assertIn("route lobby", reply)
+        self.draft_days("Monday")
+        reply = self.say("add the garage", text("I've added the garage."), text("I've added the garage."))
+        self.assertNotIn("added", reply)
+
+    def test_yes_to_a_day_never_creates_the_schedule(self) -> None:
+        self.draft_days("Monday", waypoints=["room1"], capture=["image"])
+        self.assertIn("Shall I create it", self.say("6pm", tool("set_fields", time="18:00"), text("ok")))
+        self.assertEqual(self.say("add Fright"), "Did you mean Friday?")
+        self.assertIn("on Monday and Friday", self.say("yes"))
+        self.assertEqual(self.schedules(), [])
+        self.say("yes", tool("propose_schedule"))
+        self.assertEqual(self.schedules()[0].weekdays_json, [0, 4])
+
     def add_schedule(self, name: str = "Night patrol") -> RobotMissionSchedule:
         self.say(f"create a schedule called {name} at room1 at 6pm on Mondays, photos",
                  tool("set_fields", name=name, waypoints=["room1"], time="18:00", weekdays=["Monday"], capture=["image"]),

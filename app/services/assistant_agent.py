@@ -62,6 +62,8 @@ _CAPTURE_NOUNS_RE = re.compile(r"\b(captures?|photos?|pictures?|images?|scans?|3
                                re.I)
 NUDGE = ("You returned nothing. Respond to the user's last message: call a tool if they asked for "
          "something or gave an answer (a misheard phrase may still contain one), otherwise reply to them.")
+NOT_SAVED = ("That change was NOT saved, and the user hasn't heard your reply. Call set_fields with what they asked "
+             "for, or if you aren't sure what they meant, ask them. Never say you changed something you didn't.")
 # Besides robot_assistant's checks: "your schedule is created", "it's now switched on".
 _DONE_CLAIM_RE = re.compile(
     r"\b(is|was|it'?s) (now|all) (created|set up|switched on|turned on|enabled)\b|\b(it'?s|is) (been )?(created|set up)\b",
@@ -433,6 +435,89 @@ def _days_after_edit(current: list[int], said: str) -> list[int] | None:
             edited = True
             days = days - named if match.group("remove") else days | named
     return sorted(days) if edited and days else None
+
+
+_DAY_EDIT_RE = re.compile(
+    r"\W*(?:(?:and|also|please|now|then|okay|ok)\W+)*(?P<edit>add|include|remove|drop|delete|take (?:out|off))\s+(?:on\s+)?"
+    r"(?P<word>[a-z]{4,})(?:\s+(?:too|also|as well|please))*\W*", re.I)
+
+
+def _misheard_day(ctx: ra._Context, draft: dict[str, Any], text: str) -> int | None:
+    """"Add Fright": the day an add or remove most likely meant, to ask about. Never used unasked."""
+    match = _DAY_EDIT_RE.fullmatch(text)
+    if not match or _days_named(text) or ra._names_in_text(text, ctx.points):
+        return None
+    word = match["word"].lower()
+    if difflib.get_close_matches(word, [point.name.lower() for point in ctx.points], n=1, cutoff=0.6):
+        return None
+    removing = bool(ra._REMOVE_RE.search(match["edit"]))
+    for index, day in enumerate(_DAY_NAMES):
+        if word[:3] == day[:3] and difflib.SequenceMatcher(None, word, day).ratio() >= 0.5:
+            return index if (index in (draft.get("weekdays") or [])) == removing else None
+    return None
+
+
+_DAY_QUESTION_RE = re.compile(r"\b(?:(?:did|do) you mean|add|include|remove|drop)\b", re.I)
+
+
+def _day_guess(draft: dict[str, Any], text: str, reply: str) -> str | None:
+    """What a "yes" to this reply stands for ("add Friday"), when the reply asks about a day. Days
+    only change when the person names them, so without this a "yes" changed nothing."""
+    asked = next((part for part in reversed(re.split(r"(?<=[.!?])\s+", reply)) if part.endswith("?")), "")
+    days = ra.parse_weekdays(asked) if _DAY_QUESTION_RE.search(asked) and not re.search(r"\bor\b", asked, re.I) else None
+    if not days:
+        return None
+    named = ra._join([ra.WEEKDAY_NAMES[day] for day in days])
+    for words in (asked, text):
+        if ra._REMOVE_RE.search(words):
+            return f"remove {named}"
+        if ra._ADD_RE.search(words):
+            return f"add {named}"
+    return named if draft.get("weekdays") else f"add {named}"
+
+
+def _days_after_yes(draft: dict[str, Any], guess: str) -> list[int] | None:
+    """The days once "add Friday" is agreed to; None when it's for the model ("Friday": instead or too?)."""
+    if not draft.get("weekdays"):
+        return ra.parse_weekdays(guess) if guess.startswith("add ") else None
+    return _days_after_edit(draft["weekdays"], guess)
+
+
+_ONLY_YES_RE = re.compile(r"(?:\W*\b(?:please|that'?s|right|correct|yes|exactly|i|did|do|add|remove|it|that)\b)*\W*", re.I)
+
+
+def _only_yes(text: str) -> bool:
+    match = ra._YES_RE.match(text)
+    return bool(match and _ONLY_YES_RE.fullmatch(text[match.end():]))
+
+
+# The model saying it changed the schedule being drafted.
+_EDIT_CLAIM_RE = re.compile(
+    r"\b(?:I'?ve|I have|I)\s+(?:(?:now|just|also|already)\s+)*(?:updated|added|removed|changed|set|renamed|included|"
+    r"replaced|dropped|switched)\b|\b(?:has|have) (?:now |just |already )?been (?:updated|added|removed|changed|included)\b|"
+    r"^(?:got it|okay|ok|sure|done)\W+(?:it'?s |that'?s )?(?:now )?(?:on|for|every)\b", re.I)
+_REMOVED_RE = re.compile(r"\b(?:removed|dropped)\b", re.I)
+_ADDED_RE = re.compile(r"\b(?:added|included)\b", re.I)
+
+
+def _claimed_days(reply: str, draft: dict[str, Any]) -> tuple[str, list[int]] | None:
+    """(what it says it did: "add", "remove" or "" for unclear, days) when the draft says otherwise."""
+    current = set(draft.get("weekdays") or [])
+    for part in re.split(r"(?<=[.!?])\s+", reply):
+        if part.endswith("?") or not _EDIT_CLAIM_RE.search(part):
+            continue
+        days = set(ra.parse_weekdays(part) or [])
+        removed, added = _REMOVED_RE.search(part), _ADDED_RE.search(part)
+        if removed and added:
+            continue  # which day is which isn't clear; the code says what changed either way
+        if wrong := (days & current if removed else days - current):
+            return ("remove" if removed else "add" if added else ""), sorted(wrong)
+    return None
+
+
+def _claims_edit(reply: str) -> bool:
+    return any(not part.endswith("?") and _ACK_SENTENCE_RE.match(_ACK_WORD_RE.sub("", part, count=1))
+               for part in re.split(r"(?<=[.!?])\s+", reply))
 
 
 def _check_weekdays(values: list[Any], said: str = "", current: list[int] | None = None) -> tuple[list[int] | None, list[str]]:
@@ -842,6 +927,19 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
     if answered != state["draft"]:
         proposed_before = False  # a changed schedule must be read back again
         state = {**state, "draft": answered}
+    start_draft = state["draft"]
+    guess, heard = state.get("day_guess"), text
+    state = {**state, "day_guess": None}
+    if isinstance(guess, str) and ra.yes_or_no(text) == "yes":
+        # "Did you mean Friday?" "Yes": a yes to the day, never to creating the schedule.
+        proposed_before = False
+        heard = f"{text}, {guess}"
+        if days := _days_after_yes(state["draft"], guess):
+            state = {**state, "draft": {**state["draft"], "weekdays": days}}
+            if _only_yes(text):
+                return _day_changed(ctx, start_draft, state)
+    elif is_drafting(state) and (day := _misheard_day(ctx, state["draft"], text)) is not None:
+        return _ask_day(state, text, [day])
     length = ("Your replies are spoken aloud: one short sentence." if ctx.voice
               else "Keep replies to one or two short sentences, longer only when a question needs it.")
     prompt = PROMPT_ALL if everything else PROMPT_SCHEDULES
@@ -857,10 +955,10 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
     messages.append({"role": "user", "content": text})
     tools = SCHEDULE_TOOLS + ROBOT_TOOLS if everything else SCHEDULE_TOOLS
 
-    start_draft = state["draft"]
     earlier = " ".join(str(turn.get("text") or "") for turn in ctx.history[-MAX_TURNS:] if turn.get("role") != "assistant")
     reply = ""
     nudged = False
+    saved = False  # set_fields took everything it was given
     acted = False  # a tool ran this turn, so an empty answer after it is fine
     started_over = False  # a new, still empty schedule is being drafted
     tab_action: dict[str, Any] | None = None
@@ -887,6 +985,27 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
             if claim_re.search(reply) or _DONE_CLAIM_RE.search(reply):
                 logger.info("Assistant agent claimed an action and was replaced: %r", reply)
                 reply = NOTHING_DONE
+            elif is_drafting(state) and (claimed := _claimed_days(reply, state["draft"])):
+                # Live, "add Fright" was answered "I've added Friday" with nothing saved.
+                logger.info("Assistant agent claimed days that aren't saved: %r", reply)
+                edit, days = claimed
+                meant = _days_after_edit(state["draft"].get("weekdays") or [], text)
+                if meant is None or meant == state["draft"].get("weekdays"):
+                    asked = _ask_day(state, text, days, edit)
+                    asked.reply = _with_changes(ctx, start_draft, state["draft"], asked.reply, asked.reply)
+                    asked.action = tab_action
+                    return asked
+                state = {**state, "draft": {**state["draft"], "weekdays": meant}}
+                proposed_before = False
+                missing_now = _missing(state["draft"])
+                reply = _question(state["draft"], missing_now[0]) if missing_now else ""
+            elif is_drafting(state) and state["draft"] == start_draft and not saved and not tab_action and _claims_edit(reply):
+                logger.info("Assistant agent claimed an edit that isn't saved: %r", reply)
+                if not nudged:
+                    nudged = True
+                    messages += [{"role": "assistant", "content": reply}, {"role": "system", "content": NOT_SAVED}]
+                    continue
+                reply = NOTHING_DONE
             elif everything and assistant_facts.is_dead_end(reply):
                 reply = _second_look(ctx, state, text, model)
                 missing_now = _missing(state["draft"])
@@ -912,7 +1031,8 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
                     # Live, "also change the name to X" was taken as a new schedule and wiped the
                     # route. Only the person's words start over; otherwise these are edits.
                     args = {**args, "start_over": False}
-                draft, result = set_fields(ctx, state["draft"], args, said=text, earlier=earlier)
+                draft, result = set_fields(ctx, state["draft"], args, said=heard, earlier=earlier)
+                saved = not result["problems"]
                 notes += [problem for problem in result["problems"] if problem.startswith(CAPTURE_PROBLEM)]
                 if draft != state["draft"]:
                     proposed_before = False  # a changed schedule must be read back again
@@ -1033,7 +1153,7 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
         if clash and "weekdays" in missing and "every day" not in reply.lower():
             # Told to ask which days, the model sometimes asked about something else instead.
             reply = f"Should it run on {ra.describe_days(clash)}, or every day?"
-        asked = _asking({**state, "proposed": still_proposed}, reply)
+        asked = _asking({**state, "proposed": still_proposed, "day_guess": _day_guess(state["draft"], text, reply)}, reply)
         # Say what this message changed, so an edit made while a question is open isn't silent.
         # The question re-asked after a side trip stays without it.
         asked.reply = _with_changes(ctx, start_draft, state["draft"], reply,
@@ -1076,6 +1196,20 @@ def _with_changes(ctx: ra._Context, before: dict[str, Any], after: dict[str, Any
         rest = shorter
     rest = rest.strip() or question
     return f"Got it, {changes}. {rest[:1].upper()}{rest[1:]}"
+
+
+def _ask_day(state: dict[str, Any], text: str, days: list[int], edit: str = "") -> ra.AssistantResult:
+    reply = f"Did you mean {ra._join([ra.WEEKDAY_NAMES[day] for day in days])}?"
+    guess = _day_guess(state["draft"], text if ra._ADD_RE.search(text) or ra._REMOVE_RE.search(text) else edit, reply)
+    return _asking({**state, "proposed": False, "day_guess": guess}, reply)
+
+
+def _day_changed(ctx: ra._Context, before: dict[str, Any], state: dict[str, Any]) -> ra.AssistantResult:
+    missing = _missing(state["draft"])
+    if not missing:
+        return _propose(ctx, state)
+    question = _question(state["draft"], missing[0])
+    return _asking(state, _with_changes(ctx, before, state["draft"], question, question))
 
 
 def _unavailable_asked(ctx: ra._Context, text: str) -> list[str]:
