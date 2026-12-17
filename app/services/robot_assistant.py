@@ -43,7 +43,7 @@ from app.models import (
     Project, ProjectMember, Room, RobotCapturePoint, RobotCommand, RobotMission, RobotMissionSchedule, RobotPresence,
     User,
 )
-from app.services import assistant_files
+from app.services import assistant_facts, assistant_files
 from app.services.payload_catalog import payload_catalog
 from app.services.robot_capabilities import SUPPORTED_OUTPUTS, capture_capabilities, requested_outputs
 from app.schemas import (
@@ -170,7 +170,7 @@ Rules:
 - Never tell the person the exact words or commands to use. Talk naturally; if something is unclear, ask a short natural question.
 - Write plain text with no markdown, lists or emoji. In a typed chat you may use up to about five sentences when the question needs it; keep greetings and small talk short.
 - Never say you started, sent, scheduled, cancelled, opened, deleted or changed anything.
-- About this project and its robot, only state the facts listed below; if you don't know, say so. General knowledge is fine.
+- About this project and its robot, only state the facts listed below. Never answer only "I don't know": if the facts don't have it, say in a few words what SiteScope doesn't have, then give the closest thing they do say. General knowledge is fine.
 - If a question is waiting for the person's answer, reply briefly and do not ask any question yourself: the waiting question is added after your reply.
 
 Background: a 360-degree image is a panoramic photo of the whole room. A point cloud is a 3D LiDAR scan that records the room's geometry for measuring and comparing progress.
@@ -1066,6 +1066,8 @@ class _Context:
     captures: list[dict[str, Any]] = field(default_factory=list)
     # The robot's payload catalogue (services/payload_catalog.py): settings for ordering.
     payloads: list[dict[str, Any]] = field(default_factory=list)
+    # When the robot's computer last checked in (naive UTC): how old `captures` is. None: never.
+    last_seen_at: datetime | None = None
     # The person's message being answered by the agent (assistant_agent.py checks the model's
     # capture against it).
     user_text: str = ""
@@ -1183,6 +1185,83 @@ def capture_options(ctx: _Context) -> str:
     if len(available) == 1:
         return f"Right now I can only capture {capture_choices(ctx)}. {missing}".strip()
     return f"I can capture {capture_choices(ctx)}. {missing}".strip()
+
+
+# As in the app (frontend presence.ts): a robot that hasn't checked in for two minutes is off.
+ONLINE_WINDOW_SECONDS = 120
+
+
+def payload_report(ctx: _Context) -> str:
+    """Which payloads the robot has and what it can capture, from its own report. Not connected, it
+    can do nothing, and once its computer is off too, that report is old and is said to be."""
+    reported = [p for p in ctx.payloads if p["reported"]]
+    ready = [p["name"] for p in reported if p["available"]]
+    missing = [p["name"] for p in reported if not p["available"]]
+    if ctx.robot_connected:
+        if not reported:
+            return (f"The robot hasn't reported which payloads it has, so I'm assuming a 360 camera and a LiDAR. "
+                    f"{capture_options(ctx)}")
+        return f"{f'Payloads connected to the robot: {_join(ready)}. ' if ready else ''}{capture_options(ctx)}"
+    nothing = "The robot isn't connected, so it can't do anything right now."
+    if ctx.last_seen_at is None or not reported:
+        return f"{nothing} It hasn't reported which payloads it has."
+    had = f"{_join(ready)} connected" if ready else "no payloads connected"
+    gone = f", but not {_join(missing, 'or')}" if ready and missing else ""
+    now = datetime.now(dt_timezone.utc).replace(tzinfo=None)
+    if (now - ctx.last_seen_at).total_seconds() < ONLINE_WINDOW_SECONDS:
+        could = f" Once it's connected, it can capture {capture_choices(ctx)}." if ready else ""
+        return f"{nothing}{could} It has {had}{gone}."
+    seen = assistant_facts.say_moment(ctx.last_seen_at, assistant_facts._zone(ctx.timezone), _today(ctx))
+    return (f"{nothing} Its payload information hasn't been updated since {seen}. "
+            f"At that time it had {had}{gone}.")
+
+
+def capture_status(ctx: _Context) -> str:
+    """payload_report as a fact for the model. Only beside questions: next to a request, "nothing"
+    would stop the model sending a trip, which offers to connect the robot."""
+    if ctx.robot_connected:
+        return f"What the robot can capture right now: {capture_options(ctx)}"
+    return (f"What the robot can capture right now: nothing. {payload_report(ctx)} "
+            "Never say the robot can capture something now.")
+
+
+_PAYLOAD_THING = r"(?:payloads?|sensors?|lidar|camera|gas sensor|acoustic imager)"
+_CAN_IT = r"(?:can|can't|cannot|could) (?:the robot|it|you|we|be|go2w\w*)\b"
+_PAYLOAD_QUESTION_RE = re.compile(
+    r"^\W*(?:the |my |any )?(?:payloads?|sensors?)\W*$|"
+    r"\b(?:what|what's|which|any|check|show|list|tell|see|status)\b.*\b(?:payloads?|sensors)\b|"
+    rf"\b(?:what|which|why)\b.*\b{_CAN_IT}.*\b(?:collect|captur|record|measur)|"
+    rf"\b(?:is|are|isn't|aren't)\b.*\b{_PAYLOAD_THING}\b.*\b(?:working|connected|plugged|attached|on|ok|okay|available|"
+    r"online|ready|detected|there)\b", re.I)
+# "Can the robot take thermal images?" With the robot connected this may be asking for one.
+_CAN_ROBOT_RE = re.compile(r"\bcan (?:the robot|it) (?:still |even )?(?:take|capture|collect|record|do|scan|measure)\b", re.I)
+# About something else, or more than one thing: left to the model, which is given the report too.
+_NOT_PAYLOAD_STATE_RE = re.compile(
+    r"\b(?:how|add|adding|install|set ?up|remove|change|rename|new|when|where|who|last|latest|yesterday|ago|schedules?|every|"
+    r"readings?|temperature|humidity|levels?|safety|ppe|hard ?hats?|hi-?vis|page|files?|open|tab)\b|"
+    r"\b(?:and|then)\s+(?:then\s+)?(?:go|connect|disconnect|start|send|take|scan|capture|what|is|are|show|run|tell)\b", re.I)
+
+
+def _asks_about_payloads(ctx: _Context, text: str) -> bool:
+    if _NOT_PAYLOAD_STATE_RE.search(text) or _STOP_RE.search(text) or _names_in_text(text, ctx.points):
+        return False
+    return bool(_PAYLOAD_QUESTION_RE.search(text) or (not ctx.robot_connected and _CAN_ROBOT_RE.search(text)))
+
+
+# "Can the robot do a PPE check?" while it's not connected: the model answered "Yes".
+_CAN_CHECK_SAFETY_RE = re.compile(
+    r"\bcan (?:the robot|it) (?:still |even )?(?:do|perform|run|make|check|scan|look|detect|see|spot|find)\b.*"
+    r"\b(?:safety|ppe|hard ?hats?|helmets?|hi-?vis)\b", re.I)
+_SAFETY_REQUEST_RE = re.compile(r"\b(?:every|daily|schedules?|tomorrow|tonight|at \d|then|and (?:go|take|send|capture|scan))\b", re.I)
+SAFETY_NOT_CONNECTED = (
+    "The robot isn't connected, so it can't do anything right now. "
+    "The safety check looks for hard hats and hi-vis in the 360° photos it takes once it's connected."
+)
+
+
+def _asks_if_safety_check_possible(ctx: _Context, text: str) -> bool:
+    return not ctx.robot_connected and bool(_CAN_CHECK_SAFETY_RE.search(text)) and not (
+        _SAFETY_REQUEST_RE.search(text) or _STOP_RE.search(text) or _names_in_text(text, ctx.points))
 
 
 def capabilities_full(ctx: _Context) -> str:
@@ -1462,7 +1541,7 @@ def _facts(ctx: _Context, state: dict[str, Any] | None) -> str:
         *([page_fact(ctx)] if ctx.page else []),
         f"Robot: {ctx.robot_id}, {'connected' if ctx.robot_connected else 'not connected'}.",
         f"Robot activity: {'a capture is ' + mission.status.replace('_', ' ') if mission else 'idle'}.",
-        f"What the robot can capture right now: {capture_options(ctx)}",
+        capture_status(ctx),
         (
             f"Waypoints ({len(names)}): {', '.join(names[:40])}{', and more' if len(names) > 40 else ''}."
             if names
@@ -3422,6 +3501,7 @@ def _handle_message(
         connect_ok=connect_ok,
         captures=capture_capabilities(presence),
         payloads=payload_catalog(presence),
+        last_seen_at=presence.last_seen_at if presence is not None else None,
         page=page,
         view_room=view_room,
         view_date=view_date,
@@ -3523,6 +3603,13 @@ def _handle_message(
                                        state=inner.state, action=inner.action)
             return AssistantResult(reply=f"{opened.reply} {inner.reply}".strip(), state=inner.state,
                                    action=inner.action or opened.action)
+        # What the robot has and can capture is answered from its own report: told the robot was off,
+        # the model still said "Yes, the robot can capture thermal images".
+        if not state or state.get("intent") == assistant_agent.INTENT and not assistant_agent.is_drafting(state):
+            if _asks_if_safety_check_possible(ctx, text):
+                return AssistantResult(reply=SAFETY_NOT_CONNECTED, state=state)
+            if _asks_about_payloads(ctx, text):
+                return AssistantResult(reply=payload_report(ctx), state=state)
         if ctx.agent_mode == "all":
             answered = _agent_turn(ctx, state, text)
             if answered is not None:

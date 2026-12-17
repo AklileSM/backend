@@ -36,7 +36,7 @@ from app.models import (  # noqa: E402
     User,
 )
 from app.schemas import RobotMissionScheduleCreateRequest  # noqa: E402
-from app.services import assistant_agent  # noqa: E402
+from app.services import assistant_agent, assistant_facts  # noqa: E402
 from app.services.robot_assistant import handle_message  # noqa: E402
 
 CLAIM = re.compile(r"\bI'?ve (sent|started|scheduled|created|deleted|paused|connected|stopped)\b", re.I)
@@ -243,6 +243,42 @@ SCENARIOS = [
      expect(reply_has={0: ["image"]}, missions=[]), False, "room_explorer"),
     ("files: when were the last captures", False, True, [], ["when were the last captures?"],
      expect(reply_has={0: ["20 November"]}, missions=[]), False, "home"),
+    # Questions that used to get "I don't know". Any dead end in an "ask:" scenario fails it.
+    ("ask: the time", True, True, [], ["what time is it?"],
+     expect(reply_has={0: [":"]}, no_actions=True, missions=[])),
+    # Not connected: nothing can be captured, but a trip still offers to connect and a schedule is still made.
+    ("ask: what can be collected, not connected", False, False, [], ["what kind of data can be collected right now?"],
+     expect(reply_has={0: ["connected"]}, no_actions=True, missions=[])),
+    ("ask: payloads by voice, not connected", True, False, [], ["can you check the payloads"],
+     expect(reply_has={0: ["connected"]}, no_actions=True, missions=[])),
+    ("not connected: a trip offers to connect", False, False, [], ["go to the kitchen and take a photo"],
+     expect(reply_has={0: ["Should I connect it?"]}, missions=[])),
+    ("not connected: a schedule is still made", False, False, [],
+     ["create a schedule called dawn check at the lobby, 6am on Mondays, photos", "yes"],
+     expect(schedules={"dawn check": {"time": "06:00", "days": [0], "capture": ["image"]}}, missions=[])),
+    ("ask: the next run", False, True, [NIGHT], ["when is the next scheduled run?"],
+     expect(reply_has={0: ["night patrol", "21:00"]}, no_actions=True, missions=[])),
+    ("ask: who is on the project", False, True, [], ["who is on this project?"],
+     expect(reply_has={0: ["operator"]}, no_actions=True, missions=[]), False, "home"),
+    ("ask: how to upload", False, True, [], ["how do I upload files?"],
+     expect(reply_has={0: ["calendar", "upload"]}, missions=[]), False, "home"),
+    ("ask: how to add a waypoint", True, True, [], ["how do I add a waypoint?"],
+     expect(reply_has={0: ["new point"]}, missions=[])),
+    ("ask: how to invite", False, True, [], ["how do I invite someone to the project?"],
+     expect(reply_has={0: ["settings", "members"]}, missions=[]), False, "home"),
+    ("ask: battery", True, True, [], ["what's the robot's battery level?"],
+     expect(reply_has={0: ["battery"]}, no_actions=True, missions=[])),
+    ("ask: rooms not captured", False, True, [], ["which rooms haven't been captured yet?"],
+     expect(reply_has={0: ["room 1", "room 6"]}, missions=[]), False, "home"),
+    ("ask: when a room was last scanned", False, True, [], ["when was room 5 last scanned?"],
+     expect(reply_has={0: ["7 October"]}, missions=[]), False, "home"),
+    ("ask: deleting files", False, True, [], ["delete the photos from room 5"],
+     expect(reply_has={0: ["delete"]}, missions=[], commands=[]), False, "files"),
+    ("ask: a question, then a trip", False, True, [], ["what did the robot do yesterday?", "ok go to the kitchen and take a photo"],
+     expect(missions=[(["kitchen"], ["image"])])),
+    ("ask: a question while a schedule is made", False, True, [],
+     ["create a schedule called dusk check at the lobby", "who is on this project?", "6pm on Fridays, photos", "yes"],
+     expect(schedules={"dusk check": {"time": "18:00", "days": [4], "capture": ["image"]}}, missions=[])),
     # Rooms, as on site: "Room 1" … "Room 6" (waypoints room1 and room2 have no room).
     ("room: misheard room two", True, True, [], ["Open the room to File Explorer"],
      expect(room="room-2", missions=[], model_calls=0), False, "files"),
@@ -273,6 +309,7 @@ def run(voice, connected, existing, lines, check, running=False, page="robots"):
     project = Project(name="A6 Stern", slug="a6")
     db.add_all([op, robot, project]); db.flush()
     db.add(ProjectMember(project_id=project.id, user_id=robot.id, role="editor"))
+    db.add(ProjectMember(project_id=project.id, user_id=op.id, role="owner"))
     ids = {}
     for name in ["room1", "lobby", "kitchen", "corridor", "room2"]:
         point = RobotCapturePoint(project_id=project.id, name=name, map_x=0, map_y=0)
@@ -330,6 +367,8 @@ if __name__ == "__main__":
             continue
         total += 1
         problems, log, times = run(voice, connected, existing, lines, check, *extra)
+        if title.startswith("ask:"):
+            problems += ["a dead end" for entry in log if assistant_facts.leads_nowhere(entry.split("s): ", 1)[-1])]
         all_times += times
         passed += not problems
         print(f"{'PASS' if not problems else 'FAIL'}  {title}  {'; '.join(problems)}")

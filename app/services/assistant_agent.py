@@ -33,6 +33,7 @@ import httpx
 from app.api.robot_missions import create_robot_mission_schedule
 from app.config import get_settings
 from app.schemas import RobotMissionScheduleCreateRequest
+from app.services import assistant_facts
 from app.services import robot_assistant as ra
 from app.services import robot_maps
 
@@ -189,12 +190,30 @@ You also control the site robot through tools. Mention the robot only when it's 
 - The only thing you can create is a schedule, so "create X" or "make X" names a new schedule: for "make a morning check", call set_fields with name "Morning check" straight away and don't ask for a name. Use anything the user said just before it (a waypoint, a time) in the schedule too.
 - connect_robot, disconnect_robot, stop_robot and open_tab do what they say. open_tab shows a tab of the Robot missions page: Route, Schedules, Progress, Live map or History.
 - To show another page of the app (the project home page, Files, Robot missions, Compare, Room explorer, Profile or the Admin panel), call open_page. To show the captures of one of the rooms in the facts, call open_page with page room_explorer and that room. Pages and rooms are screens in the app and waypoints are places on site: open_page never moves the robot, and start_trip is only for waypoints.
-- Answer questions about the robot, waypoints, capture types and schedules from the facts only. If the facts don't say, say you don't know.
+- Answer questions about this project, its robot, people, files and schedules, and how to do things in the app, from the facts: give the answer first, in plain words. Never make up a name, number, date, button or page.
+- Never leave someone with "I don't know". If the facts don't have exactly what they asked, say in a few words what SiteScope doesn't have, then give the closest thing the facts do say or where to look. Questions that aren't about this project, you answer from what you know.
 - Never say you did something (sent, started, scheduled, created, deleted, paused, connected, stopped, opened) unless a tool just did it. You cannot see the page.
 
 {schedule_rules}
 
 {capture_words}
+
+{speech}
+
+Reply in plain text with no lists, markdown or emoji. {length}
+
+Facts:
+{facts}"""
+
+
+# The second look at a question whose first answer led nowhere: every fact there is, and no tools.
+PROMPT_ANSWER = """You are SiteScope's assistant, a friendly, helpful assistant for people on a construction project. Answer the user's last message from the facts below.
+
+- Give the answer first, in plain words.
+- If the facts don't have exactly what they asked, say in a few words what SiteScope doesn't have, then give the closest useful thing the facts do say, or where in the app to look. Never answer only "I don't know" or "I'm not sure".
+- Questions that aren't about this project (materials, methods, safety, general knowledge), answer from what you know.
+- Never make up a name, number, date, button or page that isn't in the facts.
+- You can't do anything in this reply, so never say you did. You cannot see the page.
 
 {speech}
 
@@ -646,7 +665,7 @@ def _schedule_line(schedule) -> str:
 
 
 _FILES_ASKED_RE = re.compile(r"\b(files?|captures?|captured|uploads?|uploaded|photos?|pictures?|images?|"
-                             r"point ?clouds?|videos?|pdfs?|scans?|dates?|days?)\b", re.I)
+                             r"point ?clouds?|videos?|pdfs?|scans?|scanned|photographed|dates?|days?)\b", re.I)
 
 
 def _files_lines(ctx: ra._Context) -> list[str]:
@@ -685,8 +704,22 @@ def _listed_rooms(ctx: ra._Context, waypoints: list[str], said: str, drafting: b
     return [name for name in ctx.room_names.values() if ra.normalize_name(name) not in taken]
 
 
-def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str = "") -> str:
+def _looked_up(ctx: ra._Context, said: str, *, everything: bool = False) -> list[str]:
+    """What assistant_facts knows for a question; `everything` is for the second look."""
+    return [
+        *assistant_facts.project_lines(ctx.db, ctx.project, ctx.user, ctx.timezone, ra._today(ctx)),
+        *assistant_facts.how_to_lines(said, is_admin=bool(getattr(ctx.user, "is_admin", False)), everything=everything),
+    ]
+
+
+def is_drafting(state: dict[str, Any]) -> bool:
+    return any((state.get("draft") or {}).get(key) for key in FIELDS)
+
+
+def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str = "", *, answering: bool = False) -> str:
+    """`answering`: the model has no tools and can only answer (the second look)."""
     draft = state["draft"]
+    asked = answering or (everything and not is_drafting(state) and assistant_facts.is_question(said))
     names = [point.name for point in _current_points(ctx)]
     lines = [
         f"Project: {ctx.project.name}.",
@@ -695,14 +728,14 @@ def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str 
         *([f"Rooms to look at in the Room explorer (screens, not places the robot goes): {', '.join(rooms)}."]
           if everything and (rooms := _listed_rooms(ctx, names, said, any(draft.get(key) for key in FIELDS)))
           else []),
-        f"What the robot can capture right now: {ra.capture_options(ctx)}",
+        ra.capture_status(ctx) if asked else f"What the robot can capture right now: {ra.capture_options(ctx)}",
         # Only when asked about the files: an extra line changes how the model reads other requests.
         *(_files_lines(ctx) if everything and _FILES_ASKED_RE.search(said) and not (
             ra._ROBOT_DO_RE.search(said) or ra._SCHEDULE_TALK_RE.search(said) or any(draft.get(k) for k in FIELDS))
           else []),
     ]
     others = [c for c in ctx.captures if c["output"] not in ("image", "pointcloud") and c["available"]]
-    if others:
+    if others and (ctx.robot_connected or not asked):
         lines.append("Other payload outputs (pass the id in capture): " + "; ".join(
             f"{c['output']} = {c['label']} from the {c.get('payload_name') or c.get('payload_id')}" for c in others) + ".")
     if everything:
@@ -717,6 +750,9 @@ def _facts(ctx: ra._Context, state: dict[str, Any], everything: bool, said: str 
             f"Robot status: {ra._status_reply(ctx)}",
             f"Schedules ({len(schedules)}): {'; '.join(schedules) if schedules else 'none'}.",
         ]
+        # Only beside a question: facts next to a request change how the model reads the request.
+        if assistant_facts.is_question(said) and not any(draft.get(key) for key in FIELDS):
+            lines += _looked_up(ctx, said)
     else:
         lines.append(f"Existing schedules: {', '.join(s.name for s in ra._schedules(ctx)) or 'none'}.")
     if not everything or any(draft.get(key) for key in FIELDS):
@@ -757,6 +793,31 @@ def _fallback(ctx: ra._Context, state: dict[str, Any], text: str) -> ra.Assistan
     unreachable = ra._LazyParse(lambda *_: None, text, None)
     answered = ra._fill_slot(ctx, asked.state, text, unreachable)
     return answered if answered is not None else asked
+
+
+NOT_IN_SITESCOPE = ("SiteScope doesn't have that. I can tell you about this project's files, rooms, people, reports and "
+                    "recent activity, what the robot has done and when it runs next, or how to do something in the app.")
+
+
+def _second_look(ctx: ra._Context, state: dict[str, Any], text: str, model: AgentModel) -> str:
+    """The model said "I don't know": ask again with everything SiteScope knows and no tools, so
+    nothing can happen by it. A reply that still leads nowhere is replaced by what can be asked."""
+    length = ("Your reply is spoken aloud: one short sentence, two if it helps." if ctx.voice
+              else "Keep it to one to three short sentences.")
+    facts = "\n".join([_facts(ctx, state, True, answering=True), *_files_lines(ctx), *_looked_up(ctx, text, everything=True)])
+    messages: list[dict[str, Any]] = [{"role": "system", "content": PROMPT_ANSWER.format(
+        speech=SPEECH, length=length, facts=facts)}]
+    for turn in ctx.history[-4:]:
+        content = str(turn.get("text") or "")[:600]
+        if content:
+            messages.append({"role": "assistant" if turn.get("role") == "assistant" else "user", "content": content})
+    messages.append({"role": "user", "content": text})
+    message = model(messages, [])
+    reply = ra._plain_text((message or {}).get("content") or "")
+    if not reply or assistant_facts.leads_nowhere(reply) or ra._ACTION_CLAIM_RE.search(reply) or _DONE_CLAIM_RE.search(reply):
+        logger.info("Assistant had no answer to %r: %r", text, reply)
+        return NOT_IN_SITESCOPE
+    return reply
 
 
 def _new_state() -> dict[str, Any]:
@@ -826,6 +887,12 @@ def reply_to(ctx: ra._Context, state: dict[str, Any] | None, text: str,
             if claim_re.search(reply) or _DONE_CLAIM_RE.search(reply):
                 logger.info("Assistant agent claimed an action and was replaced: %r", reply)
                 reply = NOTHING_DONE
+            elif everything and assistant_facts.is_dead_end(reply):
+                reply = _second_look(ctx, state, text, model)
+                missing_now = _missing(state["draft"])
+                if any(state["draft"].get(key) for key in FIELDS) and missing_now:
+                    # The schedule being drafted is still waiting for its next answer.
+                    reply = f"{ra._without_questions(reply)} {_question(state['draft'], missing_now[0])}".strip()
             break
 
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": calls})

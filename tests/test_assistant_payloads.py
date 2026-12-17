@@ -8,13 +8,14 @@ No live language model: FakeParser / FakeChat from the existing assistant tests.
 
 import os
 import unittest
+from datetime import datetime, timedelta
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 from sqlalchemy import select
 
 from app.models import RobotMission, RobotMissionSchedule, RobotPresence
-from app.services.robot_assistant import detect_capture
+from app.services.robot_assistant import detect_capture, handle_message
 from tests.test_robot_assistant import ConversationBase
 
 CAMERA = {"id": "camera", "kind": "camera_360", "name": "Insta360 X4", "connected": True,
@@ -39,6 +40,103 @@ class _PayloadBase(ConversationBase):
         self.db.add(RobotPresence(robot_user_id=self.robot.id, robot_username="robot-1",
                                   payload_json={"heartbeat": {"payload_drivers": list(drivers)}}))
         self.db.commit()
+
+
+class PayloadQuestionTests(_PayloadBase):
+    """What the robot has and can capture is answered from its report, never by the model. Not
+    connected, it can do nothing, and an old report is called old."""
+
+    OFF = "The robot isn't connected, so it can't do anything right now."
+
+    def ask(self, message: str, *, connected: bool = True, seen: timedelta | None = None, replies=("OK.",), state=None) -> str:
+        presence = self.db.scalar(select(RobotPresence))
+        if seen is not None and presence is not None:
+            presence.last_seen_at = datetime.utcnow() - seen
+            self.db.commit()
+        self.told = []
+
+        def model(messages, tools):
+            self.told.append(messages[0]["content"])
+            return {"content": replies[min(len(self.told), len(replies)) - 1]}
+
+        return handle_message(db=self.db, user=self.operator, project_slug="demo", robot_id="robot-1", message=message,
+                              state=state, timezone="Asia/Dubai", robot_connected=connected, voice=False,
+                              agent_mode="all", agent_model=model).reply
+
+    def test_off(self) -> None:
+        self.report(CAMERA, dict(LIDAR, connected=False, detail="No data."), THERMAL)
+        for message in ("what payloads are on the robot right now?", "what kind of data can be collected right now?",
+                        "can you check the payloads?", "is the lidar working?", "can the robot take thermal images?",
+                        "payloads?", "what can it capture?"):
+            with self.subTest(message=message):
+                reply = self.ask(message, connected=False, seen=timedelta(days=1))
+                self.assertTrue(reply.startswith(self.OFF + " Its payload information hasn't been updated since yesterday at "), reply)
+                self.assertTrue(reply.endswith("At that time it had Insta360 X4 and Thermal camera (simulated) connected, "
+                                               "but not LiDAR."), reply)
+                self.assertEqual(self.told, [])
+
+    def test_on_but_not_connected_is_not_called_old(self) -> None:
+        self.report(CAMERA, LIDAR)
+        self.assertEqual(
+            self.ask("what can be collected right now?", connected=False, seen=timedelta(seconds=20)),
+            self.OFF + " Once it's connected, it can capture a 360° image, a point cloud, or both. "
+                       "It has Insta360 X4 and LiDAR connected.")
+
+    def test_never_reported(self) -> None:
+        self.assertEqual(self.ask("what payloads does it have?", connected=False),
+                         self.OFF + " It hasn't reported which payloads it has.")
+        self.assertIn("I'm assuming a 360 camera and a LiDAR.", self.ask("what payloads does it have?"))
+
+    def test_connected(self) -> None:
+        self.report(CAMERA, LIDAR)
+        self.assertEqual(self.ask("is the lidar working?"), "Payloads connected to the robot: Insta360 X4 and LiDAR. "
+                                                            "I can capture a 360° image, a point cloud, or both.")
+
+    def test_connected_with_one_unplugged(self) -> None:
+        self.report(CAMERA, dict(LIDAR, connected=False, detail="Check its cable."))
+        self.assertEqual(
+            self.ask("what payloads are connected?"), "Payloads connected to the robot: Insta360 X4. Right now I can only "
+            "capture a 360° image. A point cloud isn't possible right now: Check its cable.")
+
+    def test_other_questions_and_requests_go_to_the_model(self) -> None:
+        self.report(CAMERA, LIDAR)
+        for message in ("how do I add a payload?", "go to room1 and take a photo", "create a schedule called sensor run",
+                        "can you take a photo?", "what are the latest sensor readings?", "when was the camera last connected?",
+                        "check the payloads and go to room1", "what payloads are connected and who is on the project?"):
+            with self.subTest(message=message):
+                self.ask(message, connected=False, seen=timedelta(hours=5))
+                self.assertTrue(self.told)
+
+    def test_the_model_is_told_too_but_only_beside_questions(self) -> None:
+        self.report(CAMERA, LIDAR)
+        old = "What the robot can capture right now: nothing."
+        self.ask("who is on the project and is the lidar on?", connected=False, seen=timedelta(hours=5))
+        self.assertIn(old, self.told[0])
+        self.ask("hmm", connected=False, seen=timedelta(hours=5), replies=("I don't know.", "It isn't connected."))
+        self.assertIn(old, self.told[1])
+        # A trip offers to connect the robot, and a schedule can be made while it's off.
+        for message in ("go to room1 and take a photo", "create a schedule called night run"):
+            with self.subTest(message=message):
+                self.ask(message, connected=False, seen=timedelta(hours=5))
+                self.assertNotIn(old, self.told[0])
+
+    def test_an_offline_robot_cannot_do_the_safety_check(self) -> None:
+        self.report(CAMERA, LIDAR)
+        for message in ("can the robot do a PPE check?", "can the robot do a safety check right now?",
+                        "can it check for hard hats?", "can the robot scan for hi-vis vests?"):
+            with self.subTest(message=message):
+                reply = self.ask(message, connected=False, seen=timedelta(hours=5))
+                self.assertTrue(reply.startswith("The robot isn't connected, so it can't do anything right now."), reply)
+                self.assertIn("hard hats", reply)
+                self.assertFalse(self.told)
+        # Requests, schedules and a connected robot go to the model as before.
+        for message, connected in (("can the robot do a safety check at room1?", False),
+                                   ("can the robot do a safety check every day at 8?", False),
+                                   ("can you turn on the safety check for Morning round?", False),
+                                   ("can the robot do a PPE check?", True)):
+            with self.subTest(message=message):
+                self.ask(message, connected=connected, seen=timedelta(seconds=5))
+                self.assertTrue(self.told)
 
 
 class AssistantPayloadTests(_PayloadBase):
